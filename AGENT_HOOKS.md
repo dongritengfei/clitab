@@ -65,7 +65,10 @@ injected into the tab's ordinary shell, which keeps shell integration (cwd
 reporting, title revert) working and appends to the same transcript (no
 `--fork-session`). A tab whose agent was *launched but never prompted* (no
 hook ever fired, so no session exists) comes back with the plain `<agent>`
-relaunched instead — a fresh session, the screen the user left behind.
+relaunched instead — a fresh session, the screen the user left behind. Launch
+flags such as `--yolo` are captured by the shell integration's strict launch
+signal (preexec reports the shell-expanded argv) and replayed, shell-quoted, on
+both the `--resume` and the plain relaunch.
 
 - The binding (`sid`/`tp`/`a`) rides the UserPromptSubmit payload and
   refreshes on every prompt; only the *latest* session per tab is recorded.

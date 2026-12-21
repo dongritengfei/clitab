@@ -30,9 +30,10 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
 - **Session restore** — relaunch to the tabs you left behind: same order,
   same names, and the agent session you were in resumes where it stopped
   (the active tab automatically, the others on first click); an agent you
-  had launched but never prompted comes back as a fresh launch. Restored
-  sessions show their earlier prompts as **History** rows in the timeline;
-  clicking one jumps to that prompt in the resumed terminal.
+  had launched but never prompted comes back as a fresh launch, and launch
+  flags such as `--yolo` are replayed too. Restored sessions show their
+  earlier prompts as **History** rows in the timeline; clicking one jumps to
+  that prompt in the resumed terminal.
 - **Pinned input strip** — scroll up to read and the terminal's bottom rows
   stay on screen as a live, typeable mirror: answer long agent questions
   without losing your place. `⌘⇧B` moves the caret in and out; Tab
@@ -43,7 +44,11 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
 - **TUI-aware copy** — selecting across a hard-wrapped agent paragraph puts
   the logical line back together instead of adding a newline per visual row;
   real line breaks, lists and blank lines are preserved.
-- **Terminal search** `⌘F`, desktop-grade shortcuts, 5000-line scrollback.
+- **Clickable links** — `http(s)` URLs open in your browser; absolute and
+  `~/` file paths (with optional `:line[:col]`) open in the default app.
+  Links stay clickable across soft-wrapped and hard-wrapped rows.
+- **Terminal search** `⌘F`, scroll to top/bottom `⌘↑` / `⌘↓`,
+  desktop-grade shortcuts, 5000-line scrollback.
 
 ## Install (macOS)
 

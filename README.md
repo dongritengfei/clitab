@@ -40,6 +40,9 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
 - **Open from Finder** — Services → "New clitab Tab Here".
 - **Resizable layout and font zoom** — drag the dividers between the three
   columns (double-click to reset); `⌘=` / `⌘-` / `⌘0` zoom the terminal text.
+- **TUI-aware copy** — selecting across a hard-wrapped agent paragraph puts
+  the logical line back together instead of adding a newline per visual row;
+  real line breaks, lists and blank lines are preserved.
 - **Terminal search** `⌘F`, desktop-grade shortcuts, 5000-line scrollback.
 
 ## Install (macOS)

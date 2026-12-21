@@ -238,6 +238,7 @@ function App() {
                 fontSize={terminalFontSize}
                 stripEnabled={inputStripEnabled}
                 stripFocusNonce={inputStripFocusNonce}
+                tuiSession={tab.hasClaudeTitle || tab.status !== null}
                 attach={attachTab}
                 detach={detachTab}
                 onInput={writeInput}

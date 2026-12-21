@@ -3,6 +3,7 @@ import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { registerTerm, unregisterTerm } from '../lib/termRegistry';
+import { attachSmartCopy } from '../lib/termCopy';
 import {
   attachImeRecovery,
   attachKeyEncoding,
@@ -26,6 +27,10 @@ interface TerminalProps {
   /** Each increment (⌘⇧B, from useTabManager) is a fresh request to pin the
    * strip visible and move the caret into it. */
   stripFocusNonce: number;
+  /** True while a program/TUI (agent CLI, hook-tracked session) owns this tab.
+   * Enables reflowing TUI hard-wrapped rows on copy; plain shells stay on
+   * xterm's line-for-line selection text. */
+  tuiSession: boolean;
   /** Subscribe to this tab's output; resolves once the live stream is flowing.
    * `done` (fence writes only) fires once xterm has parsed that write and
    * everything queued before it. */
@@ -105,6 +110,7 @@ export const Terminal: React.FC<TerminalProps> = ({
   fontSize,
   stripEnabled,
   stripFocusNonce,
+  tuiSession,
   attach,
   detach,
   onInput,
@@ -135,6 +141,8 @@ export const Terminal: React.FC<TerminalProps> = ({
   stripEnabledRef.current = stripEnabled;
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
+  const tuiSessionRef = useRef(tuiSession);
+  tuiSessionRef.current = tuiSession;
   const [stripVisible, setStripVisible] = useState(false);
   const stripVisibleRef = useRef(false);
   // The mirror has keyboard focus; pins the strip visible.
@@ -254,6 +262,7 @@ export const Terminal: React.FC<TerminalProps> = ({
     const detachIme = attachImeRecovery(container, send);
     attachKeyEncoding(term, send);
     const detachTrackpad = attachTrackpadFilter(container);
+    const detachSmartCopy = attachSmartCopy(container, term, () => tuiSessionRef.current);
 
     term.onResize(({ cols, rows }) => {
       if (cols < 1 || rows < 1) return;
@@ -341,6 +350,7 @@ export const Terminal: React.FC<TerminalProps> = ({
       observer.disconnect();
       detachTrackpad();
       detachIme();
+      detachSmartCopy();
       callbacks.current.detach(tabId);
       if (fitRef.current === fitAddon) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;

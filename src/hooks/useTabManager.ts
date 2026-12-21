@@ -511,6 +511,27 @@ export function useTabManager(): TabManagerState {
     setInputStripFocusNonce((n) => n + 1);
   }, [applyInputStripEnabled, focusActiveTerminal]);
 
+  // View ▸ Scroll to Top / Scroll to Bottom (⌘↑ / ⌘↓): jump the active
+  // tab's viewport to either end of its scrollback. Alternate-screen apps
+  // own their screen and have no history to jump through. A focused input
+  // strip hands the caret back first, so scrolling to the bottom returns to
+  // the live terminal instead of leaving the strip pinned over it.
+  const scrollActiveTerminal = useCallback(
+    (edge: 'top' | 'bottom') => {
+      const tabId = activeTabRef.current;
+      if (!tabId) return;
+      const term = getTerm(tabId);
+      if (!term || term.buffer.active.type === 'alternate') return;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest('.input-strip')) {
+        focusActiveTerminal();
+      }
+      if (edge === 'top') term.scrollToTop();
+      else term.scrollToBottom();
+    },
+    [focusActiveTerminal]
+  );
+
   const attachTab = useCallback(
     async (tabId: string, handler: OutputHandler) => {
       // Anything arriving while we catch up is queued, so the replay is always
@@ -684,6 +705,7 @@ export function useTabManager(): TabManagerState {
     resetTerminalFont,
     toggleInputStrip,
     cycleInputStripFocus,
+    scrollActiveTerminal,
   };
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
@@ -983,6 +1005,12 @@ export function useTabManager(): TabManagerState {
           case 'input-strip-focus':
             // With no tab open there is no caret to move and no strip to pin.
             if (activeTabRef.current) actions.cycleInputStripFocus();
+            break;
+          case 'scroll-top':
+            actions.scrollActiveTerminal('top');
+            break;
+          case 'scroll-bottom':
+            actions.scrollActiveTerminal('bottom');
             break;
         }
       }),

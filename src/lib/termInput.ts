@@ -30,7 +30,11 @@ export const TERM_THEME: ITheme = {
  * Key encodings xterm.js does not produce itself. Returns nothing; the
  * handler lives as long as the terminal instance.
  */
-export function attachKeyEncoding(term: XTerm, send: SendBytes): void {
+export function attachKeyEncoding(
+  term: XTerm,
+  send: SendBytes,
+  onScrollEdge?: (edge: 'top' | 'bottom') => void
+): void {
   // xterm.js implements neither modifyOtherKeys nor the kitty keyboard
   // protocol, so Shift+Enter would reach the shell as a plain CR — Claude
   // Code (which enables the kitty keyboard protocol at startup) would
@@ -47,6 +51,29 @@ export function attachKeyEncoding(term: XTerm, send: SendBytes): void {
     ) {
       if (event.type === 'keydown' && !event.repeat) {
         send(new TextEncoder().encode('\x1b[13;2u'));
+      }
+      return false;
+    }
+    /* ⌘↑ / ⌘↓ (View ▸ Scroll to Top / Scroll to Bottom). WKWebView treats
+       these as text-caret navigation before the native menu's key equivalent
+       reaches it while an editable element (xterm's helper textarea) holds
+       focus, so the menu item alone never fires in a focused terminal. Claim
+       the combo here and prevent the default so WebKit does not also move
+       the hidden textarea's caret; the native menu still handles it when
+       focus is outside a terminal. */
+    if (
+      onScrollEdge &&
+      event.metaKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+    ) {
+      if (event.type === 'keydown') {
+        event.preventDefault();
+        if (!event.repeat) {
+          onScrollEdge(event.key === 'ArrowUp' ? 'top' : 'bottom');
+        }
       }
       return false;
     }

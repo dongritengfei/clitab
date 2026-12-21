@@ -30,6 +30,8 @@ pub const ZOOM_OUT: &str = "zoom-out";
 pub const ZOOM_RESET: &str = "zoom-reset";
 pub const INPUT_STRIP: &str = "input-strip";
 pub const INPUT_STRIP_FOCUS: &str = "input-strip-focus";
+pub const SCROLL_TOP: &str = "scroll-top";
+pub const SCROLL_BOTTOM: &str = "scroll-bottom";
 
 /// Runtime handle to the "Pinned Input Strip" checkbox. The enabled pref
 /// lives in the renderer (localStorage), so the renderer reports it — at
@@ -60,6 +62,8 @@ fn is_renderer_action(id: &str) -> bool {
             | ZOOM_RESET
             | INPUT_STRIP
             | INPUT_STRIP_FOCUS
+            | SCROLL_TOP
+            | SCROLL_BOTTOM
     ) || (id.starts_with(SELECT_TAB) && id[SELECT_TAB.len()..].starts_with('-'))
 }
 
@@ -140,6 +144,12 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let zoom_out = item(app, ZOOM_OUT, "Zoom Out", "CmdOrCtrl+Minus")?;
     let zoom_reset = item(app, ZOOM_RESET, "Actual Size", "CmdOrCtrl+Digit0")?;
 
+    // Jump through the terminal scrollback. Like the tab actions, the meaning
+    // (which terminal, whether the buffer has history at all) belongs to the
+    // renderer; the native menu only guarantees the accelerators fire.
+    let scroll_top = item(app, SCROLL_TOP, "Scroll to Top", "CmdOrCtrl+Up")?;
+    let scroll_bottom = item(app, SCROLL_BOTTOM, "Scroll to Bottom", "CmdOrCtrl+Down")?;
+
     // The pinned input strip gets two entries because click and accelerator
     // are indistinguishable in one menu item, and they mean different things:
     // the checkbox is the pure on/off switch (no accelerator), while ⌘⇧B is
@@ -163,6 +173,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&zoom_in)
         .item(&zoom_out)
         .item(&zoom_reset)
+        .separator()
+        .item(&scroll_top)
+        .item(&scroll_bottom)
         .separator()
         .item(&input_strip)
         .item(&input_strip_focus)
@@ -216,6 +229,8 @@ mod tests {
         assert!(is_renderer_action(ZOOM_RESET));
         assert!(is_renderer_action(INPUT_STRIP));
         assert!(is_renderer_action(INPUT_STRIP_FOCUS));
+        assert!(is_renderer_action(SCROLL_TOP));
+        assert!(is_renderer_action(SCROLL_BOTTOM));
         assert!(is_renderer_action("select-tab-1"));
         assert!(is_renderer_action("select-tab-9"));
     }

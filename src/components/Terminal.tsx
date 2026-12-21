@@ -292,7 +292,13 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     // drop, and trackpad tap-to-drag filtering — shared with the input
     // strip's mirror, rationale in lib/termInput.ts.
     const detachIme = attachImeRecovery(container, send);
-    attachKeyEncoding(term, send);
+    attachKeyEncoding(term, send, (edge) => {
+      // Same rules as the View-menu action (useTabManager): alternate-screen
+      // apps own their screen and have no history to jump through.
+      if (term.buffer.active.type === 'alternate') return;
+      if (edge === 'top') term.scrollToTop();
+      else term.scrollToBottom();
+    });
     const detachTrackpad = attachTrackpadFilter(container);
     const detachSmartCopy = attachSmartCopy(container, term, () => tuiSessionRef.current);
 

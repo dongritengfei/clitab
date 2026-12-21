@@ -358,7 +358,15 @@ export const InputStrip: React.FC<InputStripProps> = ({
       mirror.onData((data) => sendBytes(textEncoder.encode(data)));
       // Same WKWebView input patches as the main terminal: Shift+Enter's
       // kitty encoding, IME commit recovery, tap-to-drag filtering.
-      attachKeyEncoding(mirror, sendBytes);
+      attachKeyEncoding(mirror, sendBytes, (edge) => {
+        const buffer = primary.buffer.active;
+        if (buffer.type === 'alternate') return;
+        // Jumping to the bottom returns to the live terminal: move the caret
+        // back so the strip unpins and hides at the scroll bottom.
+        primary.focus();
+        if (edge === 'top') primary.scrollToTop();
+        else primary.scrollToBottom();
+      });
       detachers.push(attachImeRecovery(inner, sendBytes));
       detachers.push(attachTrackpadFilter(host));
       // Size to the snapshot now; the trailing scan covers the flushed

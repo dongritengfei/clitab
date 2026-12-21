@@ -21,6 +21,7 @@ const SHORTCUTS: ReadonlyArray<readonly [keys: string, action: string]> = [
   ['⌘1 … ⌘8', 'Jump to tab 1–8'],
   ['⌘9', 'Jump to the last tab'],
   ['⌘F', 'Search the active terminal'],
+  ['⌘↑ / ⌘↓', 'Scroll to the top / bottom of the terminal'],
   ['⌘⇧B', 'Focus the pinned input strip (press again to return)'],
   ['⌘= / ⌘-', 'Zoom the terminal text in / out'],
   ['⌘0', 'Reset the terminal font size'],

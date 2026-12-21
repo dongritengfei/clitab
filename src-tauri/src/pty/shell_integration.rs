@@ -35,22 +35,38 @@ use std::path::{Path, PathBuf};
 const ZSH_SNIPPET: &str = r#"# clitab shell integration
 _clitab_claude_running=0
 _clitab_preexec() {
-    case "$1" in
+    # zsh hands preexec_functions the typed line as $1 and the
+    # alias-expanded line as $2: `qoderd` must reach the strict binary match
+    # as `qoder --yolo`, or the launch signal (and its args) never fires.
+    local _clitab_cmd="${2:-$1}"
+    case "$_clitab_cmd" in
         *[cC]laude*|*[qQ]oder*) _clitab_claude_running=1 ;;
     esac
-    _clitab_agent_start "$1"
+    _clitab_agent_start "$_clitab_cmd"
 }
 _clitab_agent_start() {
     # Strict launch signal: only the agent binary itself — the command's
     # first word, basename-compared — may announce a start, because restore
     # relaunches it. `vim claude.md` matches the loose glob above (harmless:
     # a title revert) but must never trigger a relaunch. `qodercli`
-    # normalizes to the protocol name `qoder`.
+    # normalizes to the protocol name `qoder`. Any leading arguments are
+    # carried along so restore can replay launch flags such as `--yolo`.
     local _clitab_bin="${1%% *}"
     _clitab_bin="${_clitab_bin##*/}"
+    local _clitab_rest=""
+    case "$1" in
+        *" "*) _clitab_rest="${1#* }" ;;
+    esac
     case "$_clitab_bin" in
-        claude) printf '\e]9;claude-start\e\\' ;;
-        qoder|qodercli) printf '\e]9;qoder-start\e\\' ;;
+        claude|qoder|qodercli)
+            local _clitab_agent="$_clitab_bin"
+            [[ $_clitab_agent == qodercli ]] && _clitab_agent=qoder
+            if [[ -n $_clitab_rest ]]; then
+                printf '\e]9;%s-start %s\e\\' "$_clitab_agent" "$_clitab_rest"
+            else
+                printf '\e]9;%s-start\e\\' "$_clitab_agent"
+            fi
+            ;;
     esac
 }
 _clitab_precmd() {
@@ -79,9 +95,20 @@ _clitab_agent_start() {
     # Strict launch signal — see the zsh snippet for the rationale.
     local _clitab_bin="${1%% *}"
     _clitab_bin="${_clitab_bin##*/}"
+    local _clitab_rest=""
+    case "$1" in
+        *" "*) _clitab_rest="${1#* }" ;;
+    esac
     case "$_clitab_bin" in
-        claude) printf '\e]9;claude-start\e\\' ;;
-        qoder|qodercli) printf '\e]9;qoder-start\e\\' ;;
+        claude|qoder|qodercli)
+            local _clitab_agent="$_clitab_bin"
+            [[ $_clitab_agent == qodercli ]] && _clitab_agent=qoder
+            if [[ -n $_clitab_rest ]]; then
+                printf '\e]9;%s-start %s\e\\' "$_clitab_agent" "$_clitab_rest"
+            else
+                printf '\e]9;%s-start\e\\' "$_clitab_agent"
+            fi
+            ;;
     esac
 }
 _clitab_prompt() {
@@ -680,6 +707,100 @@ mod tests {
                 "{shell}: qoder/qodercli launches announce qoder-start:\n{output}"
             );
         }
+    }
+
+    /// Launch flags (e.g. `--yolo`) travel with the start signal so restore
+    /// can replay them.
+    #[cfg(unix)]
+    #[test]
+    fn agent_start_carries_launch_args() {
+        for (shell, rc_name) in [("/bin/bash", "bashrc"), ("/bin/zsh", ".zshrc")] {
+            let name = Path::new(shell)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let script = "_clitab_preexec 'qoder --yolo'; \
+                          _clitab_preexec 'qodercli --dangerously-skip-permissions'";
+            let Some(output) =
+                source_wrapper(&format!("probe-start-args-{name}"), shell, rc_name, script)
+            else {
+                eprintln!("skipped: {shell} unavailable");
+                continue;
+            };
+            assert!(
+                output.contains("\u{1b}]9;qoder-start --yolo\u{1b}\\"),
+                "{shell}: launch args missing from the start signal:\n{output:?}"
+            );
+            assert!(
+                output.contains("\u{1b}]9;qoder-start --dangerously-skip-permissions\u{1b}\\"),
+                "{shell}: qodercli args missing from the start signal:\n{output:?}"
+            );
+        }
+    }
+
+    /// Aliases expand before zsh invokes preexec_functions: the typed `$1`
+    /// is `qoderd` while the expanded `$2` is `qoder --yolo`. The wrapper
+    /// must inspect the expanded line or alias-launched agents never restore
+    /// (and lose their flags).
+    #[cfg(unix)]
+    #[test]
+    fn zsh_agent_start_uses_the_alias_expanded_command() {
+        let Some(output) = source_wrapper(
+            "probe-zsh-alias",
+            "/bin/zsh",
+            ".zshrc",
+            "_clitab_preexec 'qoderd' 'qoder --yolo'",
+        ) else {
+            eprintln!("skipped: /bin/zsh unavailable");
+            return;
+        };
+        assert!(
+            output.contains("\u{1b}]9;qoder-start --yolo\u{1b}\\"),
+            "the expanded alias must carry its launch args:\n{output:?}"
+        );
+    }
+
+    /// End-to-end: a real shell wrapper emits the launch signal, the OSC
+    /// parser decodes it, and the registry writes the args into the persisted
+    /// snapshot — the same path a `qoder --yolo` session walks before quit.
+    #[cfg(unix)]
+    #[test]
+    fn launch_args_round_trip_into_the_snapshot() {
+        use crate::osc::{OscEvent, OscParser};
+
+        let Some(output) = source_wrapper(
+            "probe-args-e2e",
+            "/bin/zsh",
+            ".zshrc",
+            "_clitab_preexec 'qoder --yolo'",
+        ) else {
+            eprintln!("skipped: /bin/zsh unavailable");
+            return;
+        };
+        let events = OscParser::new().parse(output.as_bytes());
+        let (agent, args) = events
+            .into_iter()
+            .find_map(|e| match e {
+                OscEvent::AgentStart { agent, args } => Some((agent, args)),
+                _ => None,
+            })
+            .expect("the wrapper must emit an agent-start signal");
+        assert_eq!(agent, "qoder");
+        assert_eq!(args, vec!["--yolo".to_string()]);
+
+        let dir = std::env::temp_dir().join(format!("clitab-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = crate::pty::registry::Registry::with_persist_dir(dir.clone());
+        registry.insert("t1".into(), "/tmp".into());
+        let kind = crate::status::AgentKind::from_cmd(&agent).expect("known agent");
+        registry.agent_started("t1", kind, args);
+
+        let snapshot = crate::restore::load(&dir).expect("snapshot was persisted");
+        assert_eq!(snapshot.tabs[0].agent, Some(crate::status::AgentKind::Qoder));
+        assert_eq!(snapshot.tabs[0].agent_args, vec!["--yolo".to_string()]);
+        assert!(snapshot.tabs[0].agent_running);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The wrapper and the OSC parser were written independently, so nothing yet

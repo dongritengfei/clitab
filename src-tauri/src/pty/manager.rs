@@ -284,6 +284,7 @@ impl TabManager {
             // The resume injection (`begin_resume`) sets the flag.
             agent_running: false,
             last_agent: snapshot.agent,
+            last_agent_args: snapshot.agent_args,
             resume_pending: resumable,
             restored_session,
         };
@@ -320,14 +321,20 @@ impl TabManager {
         session: Option<&SessionBinding>,
         has_transcript: bool,
         last_agent: Option<AgentKind>,
+        agent_args: &[String],
     ) -> Option<String> {
         match session {
             Some(b) if has_transcript && last_agent.map_or(true, |k| k == b.agent) => {
-                Some(format!("{} --resume {}\n", b.agent.cmd(), b.sid))
+                // Args belong to the launch signal, so only replay them when
+                // it saw this exact agent (hook-only snapshots have none).
+                let args = if last_agent == Some(b.agent) { agent_args } else { &[] };
+                Some(resume_command(b.agent, args, Some(&b.sid)))
             }
-            _ => last_agent
-                .or(session.map(|b| b.agent))
-                .map(|kind| format!("{}\n", kind.cmd())),
+            _ => {
+                let kind = last_agent.or(session.map(|b| b.agent))?;
+                let args = if last_agent.is_some() { agent_args } else { &[] };
+                Some(resume_command(kind, args, None))
+            }
         }
     }
 
@@ -352,9 +359,12 @@ impl TabManager {
             .and_then(|binding| crate::history::transcript_for(binding, &record.cwd))
             .map(|path| path.is_file())
             .unwrap_or(false);
-        let Some(line) =
-            Self::resume_line(record.session.as_ref(), has_transcript, record.last_agent)
-        else {
+        let Some(line) = Self::resume_line(
+            record.session.as_ref(),
+            has_transcript,
+            record.last_agent,
+            &record.last_agent_args,
+        ) else {
             self.registry.cancel_resume(tab_id);
             Self::emit_cancelled_title(&self.app, self.registry.as_ref(), tab_id);
             return Ok(());
@@ -393,6 +403,40 @@ impl TabManager {
     }
 }
 
+/// Build the resume injection line: `<agent> <quoted args> [--resume <sid>]`.
+/// Every argument is shell-quoted before it reaches the PTY — they originate
+/// from captured command lines and from the snapshot on disk, so neither may
+/// become shell syntax.
+fn resume_command(agent: AgentKind, args: &[String], resume_sid: Option<&str>) -> String {
+    let mut parts = vec![agent.cmd().to_string()];
+    // Older snapshots may still carry captured `--resume` flags from before
+    // they were filtered at capture time.
+    parts.extend(
+        crate::osc::without_resume_flags(args)
+            .iter()
+            .map(|a| shell_quote_arg(a)),
+    );
+    if let Some(sid) = resume_sid {
+        parts.push("--resume".into());
+        parts.push(sid.to_string());
+    }
+    format!("{}\n", parts.join(" "))
+}
+
+/// Minimal POSIX shell quoting: safe bare tokens stay verbatim (so the
+/// injected line reads naturally), anything else goes in single quotes.
+fn shell_quote_arg(arg: &str) -> String {
+    let safe_bare = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@=,+%".contains(c));
+    if safe_bare {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
 /// Where a new tab starts: the requested directory if it still exists (the
 /// source tab's cwd can be deleted out from under us), otherwise the default.
 fn resolve_cwd(requested: Option<String>) -> PathBuf {
@@ -420,14 +464,56 @@ mod tests {
     fn resume_line_prefers_a_live_transcript() {
         let b = binding(AgentKind::Claude, "s-1");
         assert_eq!(
-            TabManager::resume_line(Some(&b), true, Some(AgentKind::Claude)),
+            TabManager::resume_line(Some(&b), true, Some(AgentKind::Claude), &[]),
             Some("claude --resume s-1\n".into())
         );
         // No launch signal at all (hook-only flow, or an older snapshot):
         // the binding alone still resumes.
         assert_eq!(
-            TabManager::resume_line(Some(&b), true, None),
+            TabManager::resume_line(Some(&b), true, None, &[]),
             Some("claude --resume s-1\n".into())
+        );
+    }
+
+    /// Launch flags such as `--yolo` captured by the shell integration must
+    /// survive restore, on both the exact-resume and plain-relaunch paths.
+    #[test]
+    fn resume_line_replays_launch_args() {
+        let b = binding(AgentKind::Qoder, "s-1");
+        let args = vec!["--yolo".to_string()];
+        assert_eq!(
+            TabManager::resume_line(Some(&b), true, Some(AgentKind::Qoder), &args),
+            Some("qoder --yolo --resume s-1\n".into())
+        );
+        assert_eq!(
+            TabManager::resume_line(None, false, Some(AgentKind::Qoder), &args),
+            Some("qoder --yolo\n".into())
+        );
+        // Hook-only snapshot (no launch signal): no args to replay.
+        assert_eq!(
+            TabManager::resume_line(Some(&b), true, None, &args),
+            Some("qoder --resume s-1\n".into())
+        );
+        // A snapshot that captured an earlier resume injection must not
+        // stack a duplicate `--resume` on top of the canonical one.
+        let polluted = vec!["--resume".to_string(), "old-sid".to_string()];
+        assert_eq!(
+            TabManager::resume_line(Some(&b), true, Some(AgentKind::Qoder), &polluted),
+            Some("qoder --resume s-1\n".into())
+        );
+    }
+
+    /// Quoted arguments are re-quoted safely on replay, so a captured value
+    /// can never become shell syntax.
+    #[test]
+    fn resume_command_shell_quotes_args() {
+        assert_eq!(
+            resume_command(
+                AgentKind::Claude,
+                &["--model".into(), "opus x".into(), "it's".into()],
+                Some("s-1"),
+            ),
+            "claude --model 'opus x' 'it'\\''s' --resume s-1\n"
         );
     }
 
@@ -439,21 +525,21 @@ mod tests {
     fn resume_line_falls_back_to_a_plain_relaunch() {
         // Never-prompted claude: only the shell's launch signal exists.
         assert_eq!(
-            TabManager::resume_line(None, false, Some(AgentKind::Claude)),
+            TabManager::resume_line(None, false, Some(AgentKind::Claude), &[]),
             Some("claude\n".into())
         );
         // Transcript deleted between quit and relaunch: relaunch the agent
         // instead of stranding a plain shell (the binding names the kind).
         let b = binding(AgentKind::Qoder, "s-1");
         assert_eq!(
-            TabManager::resume_line(Some(&b), false, None),
+            TabManager::resume_line(Some(&b), false, None, &[]),
             Some("qoder\n".into())
         );
         // Stale binding: qoder session on record, but claude was the last
         // launch (it fired no hook) — resuming qoder would be the wrong
         // agent, so relaunch claude.
         assert_eq!(
-            TabManager::resume_line(Some(&b), true, Some(AgentKind::Claude)),
+            TabManager::resume_line(Some(&b), true, Some(AgentKind::Claude), &[]),
             Some("claude\n".into())
         );
     }
@@ -462,7 +548,7 @@ mod tests {
     /// cancel path (plain shell, title reverts).
     #[test]
     fn resume_line_without_any_agent_is_none() {
-        assert_eq!(TabManager::resume_line(None, false, None), None);
+        assert_eq!(TabManager::resume_line(None, false, None, &[]), None);
     }
 
     #[test]

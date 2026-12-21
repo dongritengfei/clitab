@@ -47,6 +47,15 @@ pub struct SnapshotTab {
         deserialize_with = "deserialize_tolerant_agent"
     )]
     pub agent: Option<AgentKind>,
+    /// Launch arguments the agent binary was started with (e.g. `--yolo`), so
+    /// restore can replay them alongside `--resume` / plain relaunch. Tolerant
+    /// like the other fields: anything malformed degrades to no arguments.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_tolerant_args"
+    )]
+    pub agent_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,6 +114,27 @@ where
     Ok(serde_json::from_value::<AgentKind>(value).ok())
 }
 
+/// Launch arguments come from the PTY and are replayed into a shell at resume
+/// time. The resume path shell-quotes each token, but a corrupt or tampered
+/// snapshot still must not smuggle control characters or runaway payloads:
+/// anything that fails that shape check degrades to no arguments.
+fn deserialize_tolerant_args<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Ok(args) = serde_json::from_value::<Vec<String>>(value) else {
+        return Ok(Vec::new());
+    };
+    let valid = args.len() <= 32
+        && args.iter().map(|a| a.len() + 1).sum::<usize>() <= 1024
+        && args.iter().all(|a| !a.chars().any(|c| c.is_control()));
+    Ok(if valid { args } else { Vec::new() })
+}
+
 /// Best-effort write. Write-then-rename: a crash mid-write leaves the
 /// *previous* snapshot intact instead of a truncated file (rename is atomic
 /// within one filesystem). The tmp file carries a per-save unique suffix
@@ -157,6 +187,7 @@ mod tests {
                     session: None,
                     agent_running: false,
                     agent: None,
+                    agent_args: Vec::new(),
                 },
                 SnapshotTab {
                     cwd: "/b".into(),
@@ -169,6 +200,7 @@ mod tests {
                     }),
                     agent_running: true,
                     agent: Some(AgentKind::Claude),
+                    agent_args: vec!["--dangerously-skip-permissions".into()],
                 },
             ],
             Some(1),
@@ -230,6 +262,19 @@ mod tests {
         let snapshot = load(&dir).expect("an unknown agent must not sink the snapshot");
         assert_eq!(snapshot.tabs[0].agent, None);
         assert_eq!(snapshot.tabs[0].cwd, "/a");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_agent_args_degrade_to_empty() {
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join("tab-snapshot.json"),
+            r#"{"version":1,"tabs":[{"cwd":"/a","title":"/a","hasProgramTitle":false,"agentRunning":true,"agent":"qoder","agentArgs":["--yolo","bad\narg"]}]}"#,
+        )
+        .unwrap();
+        let snapshot = load(&dir).expect("snapshot still loads");
+        assert!(snapshot.tabs[0].agent_args.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

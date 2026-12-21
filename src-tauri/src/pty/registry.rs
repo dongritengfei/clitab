@@ -71,6 +71,10 @@ pub struct TabRecord {
     /// hook binding in sight — restore relaunches the plain binary when the
     /// binding/transcript path is unavailable.
     pub last_agent: Option<AgentKind>,
+    /// Launch arguments captured with `last_agent` (e.g. `--yolo`), replayed
+    /// on restore alongside the resume / relaunch line. Cleared on the next
+    /// agent launch.
+    pub last_agent_args: Vec<String>,
     /// Restored tab whose resume has not been issued yet. Set at restore for
     /// resumable tabs; cleared by `begin_resume` / `cancel_resume`.
     pub resume_pending: bool,
@@ -135,6 +139,7 @@ impl Registry {
             session: None,
             agent_running: false,
             last_agent: None,
+            last_agent_args: Vec::new(),
             resume_pending: false,
             restored_session: false,
         };
@@ -324,13 +329,18 @@ impl Registry {
     /// `<agent>-start`): liveness with no hook event — a never-prompted
     /// agent fires none — plus the kind restore needs for a plain relaunch.
     /// Change-gated like every other snapshot-relevant mutator.
-    pub fn agent_started(&self, id: &str, agent: AgentKind) {
+    pub fn agent_started(&self, id: &str, agent: AgentKind, args: Vec<String>) {
         let changed = {
             let mut tabs = lock(&self.tabs);
             match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab) if !tab.agent_running || tab.last_agent != Some(agent) => {
+                Some(tab)
+                    if !tab.agent_running
+                        || tab.last_agent != Some(agent)
+                        || tab.last_agent_args != args =>
+                {
                     tab.agent_running = true;
                     tab.last_agent = Some(agent);
+                    tab.last_agent_args = args;
                     true
                 }
                 _ => false,
@@ -623,6 +633,7 @@ impl Registry {
                     // gate reads this field.
                     agent_running: t.agent_running || t.resume_pending,
                     agent: t.last_agent,
+                    agent_args: t.last_agent_args,
                 })
                 .collect(),
             active_index,
@@ -1242,6 +1253,7 @@ mod tests {
             session: Some(binding("s-1")),
             agent_running: true,
             last_agent: None,
+            last_agent_args: Vec::new(),
             resume_pending: true,
             restored_session: true,
         }
@@ -1272,19 +1284,33 @@ mod tests {
     fn agent_started_records_liveness_and_kind() {
         let registry = Registry::new();
         registry.insert("t1".into(), "/tmp".into());
-        registry.agent_started("t1", AgentKind::Claude);
+        registry.agent_started("t1", AgentKind::Claude, vec![]);
         let tab = registry.get("t1").unwrap();
         assert!(tab.agent_running, "the agent binary is running — no hook needed");
         assert_eq!(tab.last_agent, Some(AgentKind::Claude));
         // Latest launch wins (claude exited, qoder started in the same tab).
-        registry.agent_started("t1", AgentKind::Qoder);
+        registry.agent_started("t1", AgentKind::Qoder, vec![]);
         assert_eq!(registry.get("t1").unwrap().last_agent, Some(AgentKind::Qoder));
         // claude-done clears liveness but keeps the kind: restore gates on
         // agent_running, and the next launch re-records anyway.
         registry.set_agent_running("t1", false);
         assert_eq!(registry.get("t1").unwrap().last_agent, Some(AgentKind::Qoder));
         // Unknown tabs are a silent no-op, like every other mutator.
-        registry.agent_started("nope", AgentKind::Claude);
+        registry.agent_started("nope", AgentKind::Claude, vec![]);
+    }
+
+    #[test]
+    fn agent_started_records_launch_args_and_snapshots_them() {
+        let registry = Registry::new();
+        registry.insert("t1".into(), "/tmp".into());
+        registry.agent_started("t1", AgentKind::Qoder, vec!["--yolo".into()]);
+        let tab = registry.get("t1").unwrap();
+        assert_eq!(tab.last_agent_args, vec!["--yolo".to_string()]);
+        assert_eq!(registry.snapshot().tabs[0].agent_args, vec!["--yolo".to_string()]);
+        // A later bare launch clears the stale arguments.
+        registry.agent_started("t1", AgentKind::Qoder, vec![]);
+        assert!(registry.get("t1").unwrap().last_agent_args.is_empty());
+        assert!(registry.snapshot().tabs[0].agent_args.is_empty());
     }
 
     #[test]
@@ -1292,7 +1318,7 @@ mod tests {
         let registry = Registry::new();
         registry.insert("t1".into(), "/tmp".into());
         assert_eq!(registry.snapshot().tabs[0].agent, None);
-        registry.agent_started("t1", AgentKind::Claude);
+        registry.agent_started("t1", AgentKind::Claude, vec![]);
         assert_eq!(registry.snapshot().tabs[0].agent, Some(AgentKind::Claude));
     }
 

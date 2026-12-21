@@ -495,6 +495,7 @@ mod tests {
             session: None,
             agent_running: false,
             last_agent: None,
+            last_agent_args: Vec::new(),
             resume_pending: false,
             restored_session: false,
         };
@@ -528,6 +529,7 @@ mod tests {
             session: None,
             agent_running: false,
             last_agent: None,
+            last_agent_args: Vec::new(),
             resume_pending: false,
             restored_session: false,
         };
@@ -559,6 +561,7 @@ mod tests {
             session: None,
             agent_running: false,
             last_agent: None,
+            last_agent_args: Vec::new(),
             resume_pending: true,
             restored_session: true,
         };

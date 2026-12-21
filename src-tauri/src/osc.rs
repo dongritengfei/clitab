@@ -29,11 +29,12 @@ pub enum OscEvent {
     CwdChanged(String),
     Bell,
     PromptReady,
-    /// OSC 9 `<agent>-start`: the shell integration's preexec saw an agent
-    /// binary launched as the command itself (strict first-word match — a
-    /// `vim claude.md` must NOT count). Payload is the normalized agent name
-    /// (`claude` / `qoder`), decoded into `status::AgentKind` by the caller.
-    AgentStart(String),
+    /// OSC 9 `<agent>-start [args]`: the shell integration's preexec saw an
+    /// agent binary launched as the command itself (strict first-word match —
+    /// a `vim claude.md` must NOT count). The agent name (`claude` / `qoder`)
+    /// decodes into `status::AgentKind` by the caller; the optional trailing
+    /// launch arguments let restore replay flags such as `--yolo`.
+    AgentStart { agent: String, args: Vec<String> },
     /// OSC 7777: the clitab hook protocol. The payload is the raw text after
     /// the first `;` (parameters rejoined losslessly); JSON semantics live in
     /// `crate::status`, not here.
@@ -227,12 +228,171 @@ impl OscParser {
             "0" | "1" | "2" => Some(OscEvent::TitleChanged(value)),
             "7" => Some(OscEvent::CwdChanged(parse_osc7_path(&value))),
             "9" if value == "claude-done" => Some(OscEvent::PromptReady),
-            "9" if value == "claude-start" => Some(OscEvent::AgentStart("claude".into())),
-            "9" if value == "qoder-start" => Some(OscEvent::AgentStart("qoder".into())),
+            "9" if value.starts_with("claude-start") || value.starts_with("qoder-start") => {
+                parse_agent_start(&value)
+            }
             "7777" if !value.is_empty() => Some(OscEvent::Clitab(value)),
             _ => None,
         }
     }
+}
+
+/// Decode `<agent>-start[ <command line>]` into the normalized agent name and
+/// its launch arguments. A malformed or unsafe argument string drops the args
+/// (the start signal itself survives) rather than guessing at shell syntax;
+/// the arguments are replayed into a shell at resume time, so the parser only
+/// accepts plain tokens, quotes and backslash escapes — never expansions or
+/// control operators.
+fn parse_agent_start(value: &str) -> Option<OscEvent> {
+    for (prefix, agent) in [("claude-start", "claude"), ("qoder-start", "qoder")] {
+        let Some(rest) = value.strip_prefix(prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            return Some(OscEvent::AgentStart { agent: agent.into(), args: Vec::new() });
+        }
+        let raw = rest.strip_prefix(' ')?;
+        return Some(OscEvent::AgentStart {
+            agent: agent.into(),
+            args: parse_launch_args(raw),
+        });
+    }
+    None
+}
+
+/// Split a captured launch command line into shell arguments. Conservative on
+/// purpose: unquoted shell operators (`;`, `|`, `&`, redirects, `$`, backticks,
+/// comments) mean the line was more than a bare agent invocation, and unbalanced
+/// quotes or control characters are rejected outright — all degrade to "no
+/// args". Quoted values are kept literal; expansion syntax is refused so a
+/// stale `$(...)` is never replayed.
+fn parse_launch_args(raw: &str) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if has_token {
+                    args.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            '\'' => {
+                has_token = true;
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    if !is_safe_arg_char(c) {
+                        return Vec::new();
+                    }
+                    cur.push(c);
+                }
+                if !closed {
+                    return Vec::new();
+                }
+            }
+            '"' => {
+                has_token = true;
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let Some(next) = chars.next() else {
+                                return Vec::new();
+                            };
+                            if !is_safe_arg_char(next) {
+                                return Vec::new();
+                            }
+                            cur.push(next);
+                        }
+                        '$' | '`' => return Vec::new(),
+                        _ => {
+                            if !is_safe_arg_char(c) {
+                                return Vec::new();
+                            }
+                            cur.push(c);
+                        }
+                    }
+                }
+                if !closed {
+                    return Vec::new();
+                }
+            }
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Vec::new();
+                };
+                if !is_safe_arg_char(next) {
+                    return Vec::new();
+                }
+                has_token = true;
+                cur.push(next);
+            }
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '$' | '`' | '#' | '\n'
+            | '\r' => return Vec::new(),
+            _ => {
+                if !is_safe_arg_char(c) {
+                    return Vec::new();
+                }
+                has_token = true;
+                cur.push(c);
+            }
+        }
+    }
+
+    if has_token {
+        args.push(cur);
+    }
+    let args = without_resume_flags(&args);
+    // Bound what gets persisted and replayed: an accidental paste must not
+    // bloat the snapshot or the injected resume line.
+    if args.len() > 32 || args.iter().map(|a| a.len() + 1).sum::<usize>() > 1024 {
+        return Vec::new();
+    }
+    args
+}
+
+/// Drop an existing `--resume`/`-r` invocation before persisting launch args.
+/// clitab's own resume injection is also a launch, so without this its
+/// `<agent> --resume <sid>` line would be captured and replayed next time as
+/// a duplicate `--resume` (and pin an older sid). Restore always appends the
+/// canonical binding sid itself.
+pub(crate) fn without_resume_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--resume" || arg == "-r" {
+            // Both accept an optional value: skip it when present.
+            i += 1;
+            if i < args.len() && !args[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--resume=") || arg.starts_with("-r=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Printable, non-control text (spaces allowed inside quoted arguments).
+fn is_safe_arg_char(c: char) -> bool {
+    !c.is_control() && c != '\u{7f}'
 }
 
 /// `OSC 7` payloads look like `file://<hostname><path>`, where the path may be
@@ -401,12 +561,79 @@ mod tests {
     fn osc9_agent_start() {
         let mut parser = OscParser::new();
         let events = parser.parse(b"\x1b]9;claude-start\x1b\\");
-        assert_eq!(events, vec![OscEvent::AgentStart("claude".into())]);
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStart { agent: "claude".into(), args: Vec::new() }]
+        );
         let events = parser.parse(b"\x1b]9;qoder-start\x1b\\");
-        assert_eq!(events, vec![OscEvent::AgentStart("qoder".into())]);
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStart { agent: "qoder".into(), args: Vec::new() }]
+        );
         // Any other OSC 9 payload stays ignored.
         let events = parser.parse(b"\x1b]9;vim-start\x1b\\");
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn osc9_agent_start_carries_launch_args() {
+        let mut parser = OscParser::new();
+        let events = parser.parse(b"\x1b]9;qoder-start --yolo\x1b\\");
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStart {
+                agent: "qoder".into(),
+                args: vec!["--yolo".into()]
+            }]
+        );
+        let events =
+            parser.parse(b"\x1b]9;claude-start --dangerously-skip-permissions --model 'opus x'\x1b\\");
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStart {
+                agent: "claude".into(),
+                args: vec![
+                    "--dangerously-skip-permissions".into(),
+                    "--model".into(),
+                    "opus x".into(),
+                ]
+            }]
+        );
+        // clitab's own resume injection is not a user launch flag: strip the
+        // existing session id so restore cannot duplicate `--resume`.
+        let events =
+            parser.parse(b"\x1b]9;qoder-start --resume old-sid --yolo\x1b\\");
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStart {
+                agent: "qoder".into(),
+                args: vec!["--yolo".into()]
+            }]
+        );
+        let events = parser.parse(b"\x1b]9;qoder-start --resume=old-sid -r old2\x1b\\");
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStart { agent: "qoder".into(), args: Vec::new() }]
+        );
+    }
+
+    #[test]
+    fn osc9_agent_start_rejects_shell_syntax_and_expansions() {
+        let mut parser = OscParser::new();
+        for payload in [
+            "claude-start --yolo; rm -rf /",
+            "claude-start --yolo | tee log",
+            "claude-start --model $(whoami)",
+            "claude-start --model \"$(whoami)\"",
+            "claude-start --model 'unclosed",
+        ] {
+            let bytes = format!("\x1b]9;{payload}\x1b\\");
+            assert_eq!(
+                parser.parse(bytes.as_bytes()),
+                vec![OscEvent::AgentStart { agent: "claude".into(), args: Vec::new() }],
+                "payload {payload:?} must degrade to no args"
+            );
+        }
     }
 
     #[test]

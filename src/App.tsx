@@ -89,6 +89,11 @@ function App() {
     startWidth: number;
     current: number;
   } | null>(null);
+  // Pointer moves arrive faster than paint on high-polling mice: coalesce
+  // width updates to one per animation frame so the whole App (and both
+  // sidebars' text truncation) renders at most once a frame while dragging.
+  const dragFrame = useRef<number | null>(null);
+  const pendingWidth = useRef<{ which: Splitter; width: number } | null>(null);
 
   const startSplitterDrag =
     (which: Splitter) => (event: React.PointerEvent<HTMLDivElement>) => {
@@ -122,17 +127,33 @@ function App() {
         : clamp(gesture.startWidth + delta, TIMELINE_MIN, TIMELINE_MAX);
     if (next === gesture.current) return;
     gesture.current = next;
-    if (gesture.which === 'sidebar') setSidebarWidth(next);
-    else setTimelineWidth(next);
+    pendingWidth.current = { which: gesture.which, width: next };
+    if (dragFrame.current === null) {
+      dragFrame.current = requestAnimationFrame(() => {
+        dragFrame.current = null;
+        const pending = pendingWidth.current;
+        pendingWidth.current = null;
+        if (!pending) return;
+        if (pending.which === 'sidebar') setSidebarWidth(pending.width);
+        else setTimelineWidth(pending.width);
+      });
+    }
   };
 
   // pointercancel commits too: whatever width is on screen is what persists.
   const endSplitterDrag = () => {
     const gesture = drag.current;
     drag.current = null;
+    if (dragFrame.current !== null) {
+      cancelAnimationFrame(dragFrame.current);
+      dragFrame.current = null;
+    }
+    pendingWidth.current = null;
     setDragging(null);
     document.body.classList.remove('splitting');
     if (gesture) {
+      if (gesture.which === 'sidebar') setSidebarWidth(gesture.current);
+      else setTimelineWidth(gesture.current);
       saveNumber(gesture.which === 'sidebar' ? SIDEBAR_KEY : TIMELINE_KEY, gesture.current);
     }
   };
@@ -174,6 +195,19 @@ function App() {
       });
     },
     [switchTab]
+  );
+
+  // Stable callbacks keep TimelinePanel/TimelineRow memoization effective
+  // while typing or streaming output.
+  const isEventStale = useCallback(
+    (eventId: number) => activeTabId !== null && staleEvents.has(`${activeTabId}:${eventId}`),
+    [activeTabId, staleEvents]
+  );
+  const navigateEvent = useCallback(
+    (eventId: number) => {
+      if (activeTabId) navigateToEvent(activeTabId, eventId);
+    },
+    [activeTabId, navigateToEvent]
   );
 
   return (
@@ -253,10 +287,8 @@ function App() {
         width={timelineWidth}
         tabId={activeTabId}
         events={activeTabId ? timelines[activeTabId] ?? NO_EVENTS : NO_EVENTS}
-        isStale={(eventId) => activeTabId !== null && staleEvents.has(`${activeTabId}:${eventId}`)}
-        onNavigate={(eventId) => {
-          if (activeTabId) navigateToEvent(activeTabId, eventId);
-        }}
+        isStale={isEventStale}
+        onNavigate={navigateEvent}
       />
     </div>
   );

@@ -197,8 +197,9 @@ impl Registry {
     }
 
     /// A program (shell prompt, TUI, `echo -e`) set the terminal title.
-    /// Change-gated: a repaint storm must not become a write storm.
-    pub fn set_title(&self, id: &str, title: &str, is_program_title: bool) {
+    /// Change-gated: a repaint storm must not become a write storm. Returns
+    /// true only when the stored title/flags actually changed.
+    pub fn set_title(&self, id: &str, title: &str, is_program_title: bool) -> bool {
         let changed = {
             let mut tabs = lock(&self.tabs);
             match tabs.iter_mut().find(|t| t.id == id) {
@@ -215,6 +216,7 @@ impl Registry {
         if changed {
             self.persist();
         }
+        changed
     }
 
     /// OSC 7 reported a new working directory. Returns true only when the

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { displayOrder, type TimelineEvent } from '../lib/timeline';
 
 interface TimelinePanelProps {
@@ -34,7 +34,57 @@ function labelOf(ev: TimelineEvent): string {
   }
 }
 
-export const TimelinePanel: React.FC<TimelinePanelProps> = ({
+interface TimelineRowProps {
+  ev: TimelineEvent;
+  stale: boolean;
+  onNavigate: (eventId: number) => void;
+}
+
+const TimelineRow = React.memo(function TimelineRow({ ev, stale, onNavigate }: TimelineRowProps) {
+  const historical = ev.historical === true;
+  return (
+    <button
+      className={`timeline-event kind-${ev.kind}${stale ? ' stale' : ''}${
+        historical ? ' historical' : ''
+      }`}
+      disabled={stale || historical}
+      onClick={() => onNavigate(ev.id)}
+      title={
+        historical
+          ? "From the resumed session's transcript — predates this app run"
+          : stale
+            ? 'This point has scrolled out of the terminal history'
+            : 'Jump to this point in the terminal'
+      }
+    >
+      <span className="timeline-dot" aria-hidden="true" />
+      <span className="timeline-time">{formatTime(ev.startedAt ?? ev.at)}</span>
+      {historical ? (
+        <span
+          className="timeline-tag"
+          title="Loaded from the session transcript after a restore"
+        >
+          History
+        </span>
+      ) : ev.queued ? (
+        <span
+          className="timeline-tag"
+          title="Submitted while the previous turn was still running; it executes when that turn finishes"
+        >
+          Queued
+        </span>
+      ) : null}
+      {/* The label shows the message in full; the title still exposes the
+          raw hook text. The button's own title keeps the navigation hint on
+          the dot/time. */}
+      <span className="timeline-label" title={ev.msg ?? undefined}>
+        {labelOf(ev)}
+      </span>
+    </button>
+  );
+});
+
+const TimelinePanelImpl: React.FC<TimelinePanelProps> = ({
   width,
   tabId,
   events,
@@ -64,7 +114,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
   // Execution-time order for humans; the incoming array's arrival order is
   // load-bearing elsewhere (FIFO stamping of queued prompts), so sort a copy.
-  const ordered = displayOrder(events);
+  // Memoized: resizing the column or any unrelated app update reuses it.
+  const ordered = useMemo(() => displayOrder(events), [events]);
 
   return (
     <aside className="timeline-panel" aria-label="Session timeline" style={{ width }}>
@@ -78,55 +129,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             </p>
           </div>
         ) : (
-          ordered.map((ev) => {
-            const stale = isStale(ev.id);
-            // A history row predates this app run: the terminal scrollback it
-            // belonged to is gone, so it displays but never navigates.
-            const historical = ev.historical === true;
-            return (
-              <button
-                key={ev.id}
-                className={`timeline-event kind-${ev.kind}${stale ? ' stale' : ''}${
-                  historical ? ' historical' : ''
-                }`}
-                disabled={stale || historical}
-                onClick={() => onNavigate(ev.id)}
-                title={
-                  historical
-                    ? "From the resumed session's transcript — predates this app run"
-                    : stale
-                      ? 'This point has scrolled out of the terminal history'
-                      : 'Jump to this point in the terminal'
-                }
-              >
-                <span className="timeline-dot" aria-hidden="true" />
-                <span className="timeline-time">{formatTime(ev.startedAt ?? ev.at)}</span>
-                {historical ? (
-                  <span
-                    className="timeline-tag"
-                    title="Loaded from the session transcript after a restore"
-                  >
-                    History
-                  </span>
-                ) : ev.queued ? (
-                  <span
-                    className="timeline-tag"
-                    title="Submitted while the previous turn was still running; it executes when that turn finishes"
-                  >
-                    Queued
-                  </span>
-                ) : null}
-                {/* The label shows the message in full; the title still
-                    exposes the raw hook text. The button's own title keeps
-                    the navigation hint on the dot/time. */}
-                <span className="timeline-label" title={ev.msg ?? undefined}>
-                  {labelOf(ev)}
-                </span>
-              </button>
-            );
-          })
+          ordered.map((ev) => (
+            <TimelineRow key={ev.id} ev={ev} stale={isStale(ev.id)} onNavigate={onNavigate} />
+          ))
         )}
       </div>
     </aside>
   );
 };
+
+export const TimelinePanel = React.memo(TimelinePanelImpl);

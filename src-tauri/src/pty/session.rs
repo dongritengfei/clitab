@@ -26,6 +26,12 @@ const REPLAY_LIMIT: usize = 256 * 1024;
 /// A quiet period while an assistant turn is in flight means it needs input.
 const TURN_IDLE: Duration = Duration::from_secs(2);
 const WATCHER_POLL: Duration = Duration::from_millis(200);
+/// Line-oriented producers (shell loops, `seq`, agent spinners) wake the PTY
+/// reader with tiny 5–15 byte reads. Emitting each as its own IPC event floods
+/// the webview; a short coalescing window pairs with the size cap below.
+const FLUSH_DELAY: Duration = Duration::from_millis(4);
+/// Upper bound on one coalesced batch (base64 ~43 KB per event).
+const FLUSH_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -51,11 +57,16 @@ struct StreamState {
 
 /// Append to the replay ring, dropping from the front once it is full.
 fn push_recent(ring: &mut VecDeque<u8>, data: &[u8]) {
-    ring.extend(data.iter().copied());
-    let overflow = ring.len().saturating_sub(REPLAY_LIMIT);
-    for _ in 0..overflow {
-        ring.pop_front();
+    if data.len() >= REPLAY_LIMIT {
+        ring.clear();
+        ring.extend(data[data.len() - REPLAY_LIMIT..].iter().copied());
+        return;
     }
+    let overflow = (ring.len() + data.len()).saturating_sub(REPLAY_LIMIT);
+    if overflow > 0 {
+        ring.drain(..overflow.min(ring.len()));
+    }
+    ring.extend(data.iter().copied());
 }
 
 pub struct PtySession {
@@ -256,48 +267,139 @@ impl PtySession {
         program_active: Arc<AtomicBool>,
         flashed: Arc<AtomicBool>,
     ) {
-        let mut buf = vec![0u8; READ_CHUNK];
+        enum ReadMsg {
+            Chunk { bytes: Vec<u8>, idle_gap_ms: u64 },
+            Eof,
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<ReadMsg>();
+        // Pump thread: the only thread touching the blocking PTY reader. It
+        // timestamps reads where they happen (idle-gap semantics stay exact)
+        // and hands bytes to the batcher below.
+        {
+            let last_activity = Arc::clone(&last_activity);
+            thread::spawn(move || {
+                let mut buf = vec![0u8; READ_CHUNK];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break, // EOF: the shell is gone
+                        Ok(n) => {
+                            let idle_gap_ms = {
+                                let mut last = lock(&last_activity);
+                                let gap = last.elapsed().as_millis() as u64;
+                                *last = Instant::now();
+                                gap
+                            };
+                            if tx
+                                .send(ReadMsg::Chunk {
+                                    bytes: buf[..n].to_vec(),
+                                    idle_gap_ms,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(ReadMsg::Eof);
+            });
+        }
+
         let mut parser = OscParser::new();
+        let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
+        // (end offset in `pending`, idle gap before that chunk). An OSC event
+        // takes the gap of the chunk that completed it: a Prompt hook's queued
+        // vs fresh classification depends on it (see IDLE_GAP_MS).
+        let mut gaps: Vec<(usize, u64)> = Vec::new();
+        let mut eof = false;
 
         loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break, // EOF: the shell is gone
-                Ok(n) => {
-                    let data = &buf[..n];
-                    // Silence before this chunk: how long the PTY was idle.
-                    // `begin_turn` uses it to tell a prompt queued behind a
-                    // live turn (spinner output keeps gaps tiny) from a fresh
-                    // prompt after an Esc interrupt, which fires no Stop and
-                    // leaves the record looking mid-turn (see IDLE_GAP_MS).
-                    let idle_gap_ms = lock(&last_activity).elapsed().as_millis() as u64;
-                    *lock(&last_activity) = Instant::now();
-
-                    // Split the chunk at OSC event boundaries and emit each
-                    // segment *before* announcing its event. `tab-status` is
-                    // what binds a timeline entry to a terminal line in the
-                    // renderer, and the marker only lands on the line where the
-                    // OSC sequence actually appeared if the bytes preceding it
-                    // were already on their way (the renderer fences marker
-                    // registration behind its own write queue).
-                    let mut cursor = 0;
-                    for (end, event) in parser.parse_with_end(data) {
-                        emit_segment(&app, &tab_id, &stream, &data[cursor..end]);
-                        cursor = end;
-                        Self::handle_osc(
-                            &tab_id,
-                            &app,
-                            &registry,
-                            &program_active,
-                            &last_activity,
-                            &flashed,
-                            idle_gap_ms,
-                            event,
-                        );
-                    }
-                    emit_segment(&app, &tab_id, &stream, &data[cursor..]);
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            let first = match rx.recv() {
+                Ok(msg) => msg,
                 Err(_) => break,
+            };
+            let mut incoming = Some(first);
+            let deadline = Instant::now() + FLUSH_DELAY;
+            let mut chunks_in_batch = 0usize;
+            loop {
+                match incoming.take() {
+                    Some(ReadMsg::Chunk { bytes, idle_gap_ms }) => {
+                        pending.extend_from_slice(&bytes);
+                        gaps.push((pending.len(), idle_gap_ms));
+                        chunks_in_batch += 1;
+                        // Isolated read after quiet: an interactive echo or a
+                        // single command's first output. Ship it now instead of
+                        // paying the coalescing window as input latency; only a
+                        // back-to-back producer (small idle gap) is worth
+                        // holding for the batch.
+                        if chunks_in_batch == 1 && idle_gap_ms >= FLUSH_DELAY.as_millis() as u64 {
+                            break;
+                        }
+                        if pending.len() >= FLUSH_BYTES {
+                            break;
+                        }
+                    }
+                    Some(ReadMsg::Eof) => {
+                        eof = true;
+                        break;
+                    }
+                    None => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        match rx.recv_timeout(deadline - now) {
+                            Ok(msg) => incoming = Some(msg),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                eof = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if pending.is_empty() {
+                if eof {
+                    break;
+                }
+                continue;
+            }
+
+            // Split the batch at OSC event boundaries and emit each segment
+            // *before* announcing its event. `tab-status` is what binds a
+            // timeline entry to a terminal line in the renderer, and the
+            // marker only lands on the line where the OSC sequence actually
+            // appeared if the bytes preceding it were already on their way
+            // (the renderer fences marker registration behind its own write
+            // queue).
+            let mut cursor = 0;
+            let mut gap_idx = 0usize;
+            for (end, event) in parser.parse_with_end(&pending) {
+                emit_segment(&app, &tab_id, &stream, &pending[cursor..end]);
+                cursor = end;
+                while gap_idx + 1 < gaps.len() && gaps[gap_idx].0 < end {
+                    gap_idx += 1;
+                }
+                let idle_gap_ms = gaps.get(gap_idx).map(|(_, gap)| *gap).unwrap_or(0);
+                Self::handle_osc(
+                    &tab_id,
+                    &app,
+                    &registry,
+                    &program_active,
+                    &last_activity,
+                    &flashed,
+                    idle_gap_ms,
+                    event,
+                );
+            }
+            emit_segment(&app, &tab_id, &stream, &pending[cursor..]);
+            pending.clear();
+            gaps.clear();
+            if eof {
+                break;
             }
         }
 
@@ -320,17 +422,21 @@ impl PtySession {
                 let is_path = osc::looks_like_path(&title);
                 let is_program_title = !is_path && title.chars().count() > 3;
                 program_active.store(is_program_title, Ordering::Relaxed);
-                registry.set_title(tab_id, &title, is_program_title);
-                // The classification travels with the event so the renderer
-                // does not have to mirror (and drift from) this heuristic.
-                let _ = app.emit(
-                    "tab-title",
-                    serde_json::json!({
-                        "tab_id": tab_id,
-                        "title": title,
-                        "program_title": is_program_title,
-                    }),
-                );
+                // Repaint storms re-emit the same title; only a real change
+                // travels to the renderer.
+                if registry.set_title(tab_id, &title, is_program_title) {
+                    // The classification travels with the event so the
+                    // renderer does not have to mirror (and drift from) this
+                    // heuristic.
+                    let _ = app.emit(
+                        "tab-title",
+                        serde_json::json!({
+                            "tab_id": tab_id,
+                            "title": title,
+                            "program_title": is_program_title,
+                        }),
+                    );
+                }
             }
             OscEvent::CwdChanged(cwd) => {
                 // Persist only on a real change: OSC 7 fires on every prompt,
@@ -339,11 +445,11 @@ impl PtySession {
                     if let Some(dir) = crate::last_cwd::dir(app) {
                         crate::last_cwd::save(&dir, &cwd);
                     }
+                    let _ = app.emit(
+                        "tab-cwd",
+                        serde_json::json!({ "tab_id": tab_id, "cwd": cwd }),
+                    );
                 }
-                let _ = app.emit(
-                    "tab-cwd",
-                    serde_json::json!({ "tab_id": tab_id, "cwd": cwd }),
-                );
             }
             OscEvent::Bell => {
                 crate::attention::enter_waiting(app, registry, tab_id);
@@ -572,13 +678,19 @@ fn emit_segment(app: &AppHandle, tab_id: &str, stream: &Mutex<StreamState>, segm
 /// payload is JSON: serialising bytes as a number array costs roughly four
 /// times the bandwidth on every chunk of output.
 fn emit_output(app: &AppHandle, tab_id: &str, data: &[u8], seq: u64) {
+    #[derive(Clone, serde::Serialize)]
+    struct OutputPayload<'a> {
+        tab_id: &'a str,
+        data: String,
+        seq: u64,
+    }
     let _ = app.emit(
         "pty-output",
-        serde_json::json!({
-            "tab_id": tab_id,
-            "data": BASE64.encode(data),
-            "seq": seq,
-        }),
+        OutputPayload {
+            tab_id,
+            data: BASE64.encode(data),
+            seq,
+        },
     );
 }
 

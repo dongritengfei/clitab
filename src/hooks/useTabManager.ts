@@ -13,7 +13,9 @@ import {
   type TabCwdPayload,
   type TabExitPayload,
   type TabFlashPayload,
+  type TabNotice,
   type TabResponse,
+  type TabStatus,
   type TabStatusPayload,
   type TabTitlePayload,
   type TabWaitingPayload,
@@ -62,6 +64,38 @@ const INPUT_STRIP_KEY = 'clitab.inputStripEnabled';
 
 function toTab(response: TabResponse): Tab {
   return { ...response, flashing: false };
+}
+
+/** Payload-equality helpers: a re-sent snapshot must keep the tab object (and
+ * therefore skip the re-render) instead of allocating a fresh one. */
+function sameStatus(a: TabStatus | null, b: TabStatus | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case 'thinking': {
+      const other = b as Extract<TabStatus, { kind: 'thinking' }>;
+      return (
+        a.since === other.since &&
+        a.msg === other.msg &&
+        a.auto === other.auto &&
+        a.system === other.system
+      );
+    }
+    case 'tool': {
+      const other = b as Extract<TabStatus, { kind: 'tool' }>;
+      return a.name === other.name && a.since === other.since;
+    }
+    case 'done': {
+      const other = b as Extract<TabStatus, { kind: 'done' }>;
+      return a.duration === other.duration && a.at === other.at;
+    }
+  }
+}
+
+function sameNotice(a: TabNotice | null, b: TabNotice | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.msg === b.msg && a.at === b.at;
 }
 
 export interface TabManagerState {
@@ -343,9 +377,11 @@ export function useTabManager(): TabManagerState {
         /* the tab may already be gone */
       });
     }
-    setTabs((prev) =>
-      prev.map((tab) => (tab.id === tabId ? { ...tab, flashing: false, notice: null } : tab))
-    );
+    setTabs((prev) => {
+      const target = prev.find((tab) => tab.id === tabId);
+      if (!target || (!target.flashing && !target.notice)) return prev;
+      return prev.map((tab) => (tab.id === tabId ? { ...tab, flashing: false, notice: null } : tab));
+    });
     // Report the new active tab to the backend — the snapshot's active index
     // decides which tab auto-resumes at the next launch.
     void invoke('set_active_tab', { tabId }).catch(() => {
@@ -703,44 +739,54 @@ export function useTabManager(): TabManagerState {
 
     listeners.push(
       listen<TabTitlePayload>('tab-title', ({ payload }) => {
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.id === payload.tab_id
-              ? {
-                  ...tab,
-                  title: payload.title,
-                  // The backend already classified this; trusting it keeps the
-                  // renderer from drifting from the backend's own heuristic.
-                  hasClaudeTitle: payload.program_title,
-                }
-              : tab
-          )
-        );
+        setTabs((prev) => {
+          let changed = false;
+          const next = prev.map((tab) => {
+            if (tab.id !== payload.tab_id) return tab;
+            if (tab.title === payload.title && tab.hasClaudeTitle === payload.program_title) {
+              return tab;
+            }
+            changed = true;
+            return {
+              ...tab,
+              title: payload.title,
+              // The backend already classified this; trusting it keeps the
+              // renderer from drifting from the backend's own heuristic.
+              hasClaudeTitle: payload.program_title,
+            };
+          });
+          return changed ? next : prev;
+        });
       }),
       listen<TabCwdPayload>('tab-cwd', ({ payload }) => {
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.id === payload.tab_id
-              ? {
-                  ...tab,
-                  cwd: payload.cwd,
-                  // Keep a program's title; otherwise the path is the title.
-                  title: tab.hasClaudeTitle ? tab.title : payload.cwd,
-                }
-              : tab
-          )
-        );
+        setTabs((prev) => {
+          let changed = false;
+          const next = prev.map((tab) => {
+            if (tab.id !== payload.tab_id) return tab;
+            // Keep a program's title; otherwise the path is the title.
+            const title = tab.hasClaudeTitle ? tab.title : payload.cwd;
+            if (tab.cwd === payload.cwd && tab.title === title) return tab;
+            changed = true;
+            return { ...tab, cwd: payload.cwd, title };
+          });
+          return changed ? next : prev;
+        });
       }),
       listen<TabStatusPayload>('tab-status', ({ payload }) => {
         // The backend sends the tab's complete protocol state; replace both
         // fields rather than merging, so a cleared notice really disappears.
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.id === payload.tab_id
-              ? { ...tab, status: payload.status, notice: payload.notice }
-              : tab
-          )
-        );
+        setTabs((prev) => {
+          let changed = false;
+          const next = prev.map((tab) => {
+            if (tab.id !== payload.tab_id) return tab;
+            if (sameStatus(tab.status, payload.status) && sameNotice(tab.notice, payload.notice)) {
+              return tab;
+            }
+            changed = true;
+            return { ...tab, status: payload.status, notice: payload.notice };
+          });
+          return changed ? next : prev;
+        });
 
         // Timeline: derive events from the state transition, then bind each
         // new event to the terminal line it arrived at.
@@ -857,25 +903,34 @@ export function useTabManager(): TabManagerState {
       listen<TabFlashPayload>('tab-flash', ({ payload }) => {
         // Flashing the tab the user is already looking at is pure noise.
         if (payload.tab_id === activeTabRef.current) return;
-        setTabs((prev) =>
-          prev.map((tab) => (tab.id === payload.tab_id ? { ...tab, flashing: true } : tab))
-        );
+        setTabs((prev) => {
+          const target = prev.find((tab) => tab.id === payload.tab_id);
+          if (!target || target.flashing) return prev;
+          return prev.map((tab) =>
+            tab.id === payload.tab_id ? { ...tab, flashing: true } : tab
+          );
+        });
       }),
       listen<PromptReadyPayload>('prompt-ready', ({ payload }) => {
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.id === payload.tab_id
-              ? { ...tab, hasClaudeTitle: false, title: tab.cwd }
-              : tab
-          )
-        );
+        setTabs((prev) => {
+          let changed = false;
+          const next = prev.map((tab) => {
+            if (tab.id !== payload.tab_id) return tab;
+            if (!tab.hasClaudeTitle && tab.title === tab.cwd) return tab;
+            changed = true;
+            return { ...tab, hasClaudeTitle: false, title: tab.cwd };
+          });
+          return changed ? next : prev;
+        });
       }),
       listen<TabWaitingPayload>('tab-waiting', ({ payload }) => {
-        setTabs((prev) =>
-          prev.map((tab) =>
+        setTabs((prev) => {
+          const target = prev.find((tab) => tab.id === payload.tab_id);
+          if (!target || target.waiting === payload.waiting) return prev;
+          return prev.map((tab) =>
             tab.id === payload.tab_id ? { ...tab, waiting: payload.waiting } : tab
-          )
-        );
+          );
+        });
       }),
       listen<FocusTabPayload>('focus-tab', ({ payload }) => {
         // The tab may have been closed while its notification sat in the

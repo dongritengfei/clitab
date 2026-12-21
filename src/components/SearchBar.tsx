@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ISearchOptions } from '@xterm/addon-search';
 import { getTerm } from '../lib/termRegistry';
-import { getSearchAddon, syncMatchTextColors } from '../lib/searchAddon';
+import { getSearchAddon, setSearchTracking, syncMatchTextColors } from '../lib/searchAddon';
 
 interface SearchBarProps {
   /** The tab being searched: the bar always targets the active terminal. */
@@ -41,29 +41,30 @@ export const SearchBar: React.FC<SearchBarProps> = ({ tabId, nonce, onClose }) =
   const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const addonFor = useCallback((id: string | null) => {
+  const stopTracking = useCallback((id: string | null) => {
     const term = id ? getTerm(id) : undefined;
-    return term ? getSearchAddon(term) : undefined;
+    if (!term) return;
+    getSearchAddon(term).clearDecorations();
+    setSearchTracking(term, false);
   }, []);
 
   const search = useCallback(
-    (direction: 'next' | 'previous', term: string, incremental = false) => {
-      if (!term) return;
-      const addon = addonFor(tabId);
-      if (!addon) return;
+    (direction: 'next' | 'previous', needle: string, incremental = false) => {
+      if (!needle) return;
+      const xterm = getTerm(tabId);
+      if (!xterm) return;
+      const addon = getSearchAddon(xterm);
+      setSearchTracking(xterm, true);
       const options: ISearchOptions = { incremental, decorations: DECORATIONS };
-      if (direction === 'next') addon.findNext(term, options);
-      else addon.findPrevious(term, options);
+      if (direction === 'next') addon.findNext(needle, options);
+      else addon.findPrevious(needle, options);
       // Decorations render on the terminal's next frame; recolor the glyphs
       // they cover once their positions exist.
-      const xterm = getTerm(tabId);
-      if (xterm) {
-        requestAnimationFrame(() =>
-          requestAnimationFrame(() => syncMatchTextColors(xterm, true))
-        );
-      }
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => syncMatchTextColors(xterm, true))
+      );
     },
-    [addonFor, tabId]
+    [tabId]
   );
 
   /* Opaque-white selection for the active match while the bar is open,
@@ -85,7 +86,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({ tabId, nonce, onClose }) =
      NOT be a dependency here, or a tab switch would wipe the query that the
      effect below is carrying over. */
   useEffect(() => {
-    addonFor(tabId)?.clearDecorations();
+    stopTracking(tabId);
     setQuery('');
     inputRef.current?.focus();
   }, [nonce]);
@@ -98,22 +99,28 @@ export const SearchBar: React.FC<SearchBarProps> = ({ tabId, nonce, onClose }) =
   const prevTabId = useRef(tabId);
   useEffect(() => {
     if (prevTabId.current === tabId) return;
-    addonFor(prevTabId.current)?.clearDecorations();
+    stopTracking(prevTabId.current);
     prevTabId.current = tabId;
     if (query) search('next', query);
   }, [tabId]);
 
+  // Unmount (close, last tab closed, app teardown): drop decorations and stop
+  // the per-render recolor hook on whichever terminal was current.
+  const tabIdRef = useRef(tabId);
+  tabIdRef.current = tabId;
+  useEffect(() => () => stopTracking(tabIdRef.current), [stopTracking]);
+
   const close = useCallback(() => {
-    addonFor(tabId)?.clearDecorations();
+    stopTracking(tabId);
     onClose();
     // Hand the caret back so typing continues without a click.
     getTerm(tabId)?.focus();
-  }, [addonFor, tabId, onClose]);
+  }, [stopTracking, tabId, onClose]);
 
   const onQueryChange = (value: string) => {
     setQuery(value);
     if (!value) {
-      addonFor(tabId)?.clearDecorations();
+      stopTracking(tabId);
       return;
     }
     // Incremental: extending the current match keeps the view still while

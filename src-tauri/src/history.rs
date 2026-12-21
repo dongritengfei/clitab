@@ -5,10 +5,10 @@
 
 use crate::status::{AgentKind, SessionBinding};
 use chrono::DateTime;
-use serde::Serialize;
-use std::collections::VecDeque;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Matches the timeline's renderer-side cap (`MAX_TIMELINE_EVENTS` in
@@ -58,53 +58,135 @@ pub fn transcript_for(binding: &SessionBinding, cwd: &str) -> Option<PathBuf> {
     )
 }
 
+/// Block size for the backwards scan below.
+const READ_BLOCK: usize = 64 * 1024;
+
 /// The real user prompts of a transcript, oldest first, capped to the last
 /// `cap`. Tolerant line-by-line: a truncated tail line, a non-JSON line or an
 /// unknown record shape is skipped, never an error (Review Focus 2).
+///
+/// Transcripts grow to tens of megabytes and only the tail is ever shown, so
+/// the file is read backwards in blocks and scanning stops as soon as `cap`
+/// prompts are collected. A prompt-free tail still degrades to a linear scan.
 pub fn user_prompts(path: &Path, cap: usize) -> Vec<HistoryPrompt> {
-    let Ok(file) = File::open(path) else {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
-    let mut out: VecDeque<HistoryPrompt> = VecDeque::new();
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
-        let Some(prompt) = prompt_of(&line) else { continue };
-        if out.len() == cap {
-            out.pop_front();
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<HistoryPrompt> = Vec::new();
+    let mut pos = len;
+    // Suffix of a line whose beginning lives in an earlier block.
+    let mut carry: Vec<u8> = Vec::new();
+    while pos > 0 && out.len() < cap {
+        let start = pos.saturating_sub(READ_BLOCK as u64);
+        let size = (pos - start) as usize;
+        let mut buf = vec![0u8; size + carry.len()];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf[..size]).is_err()
+        {
+            break;
         }
-        out.push_back(prompt);
+        buf[size..].copy_from_slice(&carry);
+        pos = start;
+        let mut end = buf.len();
+        let mut leftover: Option<Vec<u8>> = None;
+        while end > 0 && out.len() < cap {
+            match buf[..end].iter().rposition(|&byte| byte == b'\n') {
+                Some(newline) => {
+                    if let Some(prompt) = parse_line(&buf[newline + 1..end]) {
+                        out.push(prompt);
+                    }
+                    end = newline;
+                }
+                None => {
+                    if pos == 0 {
+                        if let Some(prompt) = parse_line(&buf[..end]) {
+                            out.push(prompt);
+                        }
+                    } else {
+                        leftover = Some(buf[..end].to_vec());
+                    }
+                    end = 0;
+                }
+            }
+        }
+        carry = leftover.unwrap_or_default();
     }
-    out.into()
+    out.reverse();
+    out
+}
+
+fn parse_line(raw: &[u8]) -> Option<HistoryPrompt> {
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if raw.is_empty() {
+        return None;
+    }
+    let line = std::str::from_utf8(raw).ok()?;
+    prompt_of(line)
+}
+
+/// Only the fields the prompt filter reads; `serde` skips everything else
+/// without building a Value tree, and `Cow` borrows the common unescaped
+/// strings straight out of the line. `isSidechain` stays a Value so a
+/// malformed non-boolean value is tolerated like the old untyped lookup.
+#[derive(Deserialize)]
+struct TranscriptLine<'a> {
+    #[serde(rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(rename = "isSidechain", default)]
+    is_sidechain: Option<serde_json::Value>,
+    timestamp: Option<Cow<'a, str>>,
+    message: Option<TranscriptMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptMessage<'a> {
+    role: Option<Cow<'a, str>>,
+    content: Option<Cow<'a, str>>,
 }
 
 fn prompt_of(line: &str) -> Option<HistoryPrompt> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    if v.get("type")?.as_str()? != "user" {
+    // Cheap conservative prefilter: every real prompt line carries the string
+    // "user" in its type/message role.
+    if !line.contains("user") {
         return None;
     }
-    if v.get("isSidechain").and_then(|s| s.as_bool()).unwrap_or(false) {
+    let v: TranscriptLine = serde_json::from_str(line).ok()?;
+    if v.kind.as_deref() != Some("user") {
         return None;
     }
-    let message = v.get("message")?;
-    if message.get("role")?.as_str()? != "user" {
+    if v.is_sidechain
+        .as_ref()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let message = v.message?;
+    if message.role.as_deref() != Some("user") {
         return None;
     }
     // Strict v1 rule (spec D6): only plain-string content. Arrays are tool
-    // results, skill injections or attachments — never a typed prompt.
-    let text = message.get("content")?.as_str()?.trim();
+    // results, skill injections or attachments — never a typed prompt. The
+    // typed Option<Cow<str>> errors out on an array, which skips the line.
+    let text = message.content?.trim().to_string();
     if text.is_empty() {
         return None;
     }
     if INJECTED_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
         return None;
     }
-    let at = DateTime::parse_from_rfc3339(v.get("timestamp")?.as_str()?)
+    let at = DateTime::parse_from_rfc3339(v.timestamp.as_deref()?)
         .ok()?
         .timestamp_millis();
     if at < 0 {
         return None;
     }
-    Some(HistoryPrompt { at: at as u64, msg: text.to_string() })
+    Some(HistoryPrompt { at: at as u64, msg: text })
 }
 
 #[cfg(test)]

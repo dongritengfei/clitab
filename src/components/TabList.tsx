@@ -40,7 +40,7 @@ interface TabListProps {
   onNewTab: () => void;
 }
 
-export const TabList: React.FC<TabListProps> = ({
+const TabListImpl: React.FC<TabListProps> = ({
   width,
   tabs,
   activeTabId,
@@ -238,8 +238,8 @@ export const TabList: React.FC<TabListProps> = ({
             count={tabs.length}
             isActive={tab.id === activeTabId}
             isDragging={tab.id === draggingId}
-            onClick={() => onTabActivate(tab.id)}
-            onClose={() => onTabClose(tab.id)}
+            onClick={onTabActivate}
+            onClose={onTabClose}
           />
         ))}
       </div>
@@ -249,3 +249,6 @@ export const TabList: React.FC<TabListProps> = ({
     </nav>
   );
 };
+
+/** Memoized: timeline/status updates and terminal output skip the sidebar. */
+export const TabList = React.memo(TabListImpl);

@@ -72,8 +72,11 @@ interface InputStripProps {
      to the screen's last row and pixel-matches the view underneath (a crop
      there would shift the block down and double its top row at the seam). */
 const SCAN_DOWN_GAP = 1;
-/** Content-scan debounce after each mirror write. */
+/** Minimum interval between content scans. A trailing throttle (not a
+    reset-on-every-write debounce): while output streams continuously the strip
+    still re-measures every interval instead of starving until output stops. */
 const SCAN_DEBOUNCE_MS = 50;
+const textEncoder = new TextEncoder();
 /** Row ceiling, further bounded to 70% of the grid: a strip taller than that
     would cover the very history the user scrolled up to read. Sized against
     the real thing (PTY probe, Claude Code 2.1.308): a "/" box+menu block is
@@ -197,6 +200,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
     // the caret once it is open); honored at the end of the fence callback.
     let focusRequested = false;
     let scanTimer: number | undefined;
+    let lastScanAt = -Infinity;
     const detachers: (() => void)[] = [];
     snapshotLanded.current = false;
     pending.current = [];
@@ -251,8 +255,13 @@ export const InputStrip: React.FC<InputStripProps> = ({
     };
     autoSizeRef.current = autoSize;
     const scheduleScan = () => {
-      window.clearTimeout(scanTimer);
-      scanTimer = window.setTimeout(autoSize, SCAN_DEBOUNCE_MS);
+      if (scanTimer !== undefined) return;
+      const wait = Math.max(0, SCAN_DEBOUNCE_MS - (performance.now() - lastScanAt));
+      scanTimer = window.setTimeout(() => {
+        scanTimer = undefined;
+        lastScanAt = performance.now();
+        autoSize();
+      }, wait);
     };
 
     const serialize = new SerializeAddon();
@@ -346,7 +355,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
 
       mirror.open(inner);
       opened = true;
-      mirror.onData((data) => sendBytes(new TextEncoder().encode(data)));
+      mirror.onData((data) => sendBytes(textEncoder.encode(data)));
       // Same WKWebView input patches as the main terminal: Shift+Enter's
       // kitty encoding, IME commit recovery, tap-to-drag filtering.
       attachKeyEncoding(mirror, sendBytes);

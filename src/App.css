@@ -72,7 +72,9 @@ body {
   padding: 10px 4px 10px 16px;
   cursor: pointer;
   border-left: 3px solid transparent;
-  transition: all 0.15s ease;
+  /* Only paint properties animate: `all` also interpolates layout/transform
+     values during resizes and drags, adding main-thread style work per frame. */
+  transition: background-color 0.15s ease, border-color 0.15s ease;
   gap: 4px;
   min-width: 0;
 }
@@ -127,8 +129,7 @@ button:focus-visible {
   background: #45475a;
   box-shadow: 0 4px 12px rgb(17 17 27 / 0.5);
   cursor: grabbing;
-  /* The base `all` transition would animate every per-move transform update
-     and make the row lag behind the pointer. */
+  /* No transition while dragging: per-move transforms must track the pointer. */
   transition: none;
 }
 

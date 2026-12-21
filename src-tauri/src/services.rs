@@ -103,6 +103,133 @@ pub fn open_tab(app: &tauri::AppHandle, cwd: Option<String>, focus: bool) {
     }
 }
 
+/// Open a link clicked in the terminal: http(s) URLs go to the default browser,
+/// absolute/`~` file paths (including optional `:line[:col]` suffixes and
+/// shell-escaped spaces) to the default application.
+pub fn open_terminal_link(raw: &str) -> Result<(), String> {
+    let target = raw.trim();
+    if target.is_empty() {
+        return Err("empty link".to_string());
+    }
+    if is_http_url(target) {
+        return launch_with_default_app(target);
+    }
+    if let Some(path) = file_url_path(target) {
+        return open_file_path(&path);
+    }
+    if !(target.starts_with('/') || target.starts_with('~')) {
+        return Err(format!("unsupported link: {target}"));
+    }
+    let candidates = file_path_candidates(target);
+    let Some(path) = candidates.iter().find(|p| p.exists()) else {
+        return Err(format!("path does not exist: {}", candidates[0].display()));
+    };
+    open_file_path(path)
+}
+
+fn open_file_path(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("path does not exist: {}", path.display()));
+    }
+    let target = path
+        .to_str()
+        .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))?;
+    launch_with_default_app(target)
+}
+
+fn is_http_url(target: &str) -> bool {
+    let has_scheme = ["http://", "https://"].iter().any(|scheme| {
+        target
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            && target.len() > scheme.len()
+    });
+    has_scheme && !target.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn file_url_path(target: &str) -> Option<PathBuf> {
+    let rest = target.strip_prefix("file://")?;
+    let after_host = if rest.starts_with('/') {
+        rest
+    } else {
+        // file://localhost/tmp/x — drop the authority, keep the absolute path.
+        &rest[rest.find('/')?..]
+    };
+    let decoded = percent_decode(after_host.split(['?', '#']).next().unwrap_or(after_host));
+    (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+}
+
+fn strip_trailing_number(path: &str) -> Option<&str> {
+    let idx = path.rfind(':')?;
+    let suffix = &path[idx + 1..];
+    (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())).then(|| &path[..idx])
+}
+
+fn strip_line_suffix(path: &str) -> &str {
+    let Some(first) = strip_trailing_number(path) else {
+        return path;
+    };
+    strip_trailing_number(first).unwrap_or(first)
+}
+
+fn expand_home(raw: &str) -> Option<PathBuf> {
+    if raw != "~" && !raw.starts_with("~/") {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    let rest = raw.strip_prefix('~').unwrap_or(raw).trim_start_matches('/');
+    Some(PathBuf::from(home).join(rest))
+}
+
+fn file_path_candidates(raw: &str) -> Vec<PathBuf> {
+    let mut variants: Vec<String> = vec![raw.to_string()];
+    let stripped = strip_line_suffix(raw);
+    if stripped != raw {
+        variants.push(stripped.to_string());
+    }
+    let unescaped = raw.replace("\\ ", " ");
+    if unescaped != raw {
+        variants.push(unescaped.clone());
+        let stripped_unescaped = strip_line_suffix(&unescaped);
+        if stripped_unescaped != unescaped {
+            variants.push(stripped_unescaped.to_string());
+        }
+    }
+    variants
+        .into_iter()
+        .map(|candidate| expand_home(&candidate).unwrap_or_else(|| PathBuf::from(candidate)))
+        .collect()
+}
+
+fn launch_with_default_app(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(target);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", target]);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(target);
+        command
+    };
+    let status = command
+        .status()
+        .map_err(|e| format!("failed to launch opener: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("failed to open {target}: {status}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +307,63 @@ mod tests {
         state.offer(PathBuf::from("/b"));
         assert_eq!(state.settle().unwrap(), PathBuf::from("/b"));
         assert_eq!(state.settle(), None);
+    }
+
+    #[test]
+    fn recognizes_http_urls_only_with_a_body() {
+        assert!(is_http_url("http://example.com"));
+        assert!(is_http_url("HTTPS://example.com/a?b=1"));
+        assert!(!is_http_url("http://"));
+        assert!(!is_http_url("https://exa mple.com"));
+        assert!(!is_http_url("/tmp/example.com"));
+        assert!(!is_http_url("file:///tmp/x"));
+    }
+
+    #[test]
+    fn strips_optional_line_and_column_suffixes() {
+        assert_eq!(strip_line_suffix("/tmp/a.ts"), "/tmp/a.ts");
+        assert_eq!(strip_line_suffix("/tmp/a.ts:12"), "/tmp/a.ts");
+        assert_eq!(strip_line_suffix("/tmp/a.ts:12:5"), "/tmp/a.ts");
+        assert_eq!(strip_line_suffix("/tmp/a:12.ts"), "/tmp/a:12.ts");
+    }
+
+    #[test]
+    fn expands_tilde_paths() {
+        let home = std::env::var_os("HOME").unwrap();
+        assert_eq!(expand_home("~").unwrap(), PathBuf::from(&home));
+        assert_eq!(expand_home("~/notes.txt").unwrap(), PathBuf::from(&home).join("notes.txt"));
+        assert_eq!(expand_home("~other/notes.txt"), None);
+        assert_eq!(expand_home("/tmp/notes.txt"), None);
+    }
+
+    #[test]
+    fn file_candidates_handle_escaped_spaces_and_line_suffixes() {
+        let candidates = file_path_candidates("/tmp/a\\ b.ts:12:5");
+        assert_eq!(candidates[0], PathBuf::from("/tmp/a\\ b.ts:12:5"));
+        assert_eq!(candidates[1], PathBuf::from("/tmp/a\\ b.ts"));
+        assert_eq!(candidates[2], PathBuf::from("/tmp/a b.ts:12:5"));
+        assert_eq!(candidates[3], PathBuf::from("/tmp/a b.ts"));
+    }
+
+    #[test]
+    fn file_urls_resolve_to_paths() {
+        assert_eq!(
+            file_url_path("file:///tmp/a%20dir/file.ts#L1").unwrap(),
+            PathBuf::from("/tmp/a dir/file.ts")
+        );
+        assert_eq!(
+            file_url_path("file://localhost/tmp/x").unwrap(),
+            PathBuf::from("/tmp/x")
+        );
+        assert_eq!(file_url_path("https://example.com"), None);
+    }
+
+    #[test]
+    fn unsupported_links_are_rejected_before_launching() {
+        assert!(open_terminal_link("").is_err());
+        assert!(open_terminal_link("javascript:alert(1)").is_err());
+        assert!(open_terminal_link("relative/file.ts").is_err());
+        assert!(open_terminal_link("/clitab-no-such/file.ts").is_err());
     }
 }
 

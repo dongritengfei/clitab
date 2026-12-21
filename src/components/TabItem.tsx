@@ -10,8 +10,8 @@ interface TabItemProps {
   isActive: boolean;
   /** Being dragged to a new position (see TabList's press→drag gesture). */
   isDragging?: boolean;
-  onClick: () => void;
-  onClose: () => void;
+  onClick: (tabId: string) => void;
+  onClose: (tabId: string) => void;
 }
 
 /** Approximate advance width of one character at the tab title's font size. */
@@ -76,7 +76,7 @@ export function formatDuration(ms: number): string {
   return `${seconds}s`;
 }
 
-export const TabItem: React.FC<TabItemProps> = ({
+const TabItemImpl: React.FC<TabItemProps> = ({
   tab,
   index,
   count,
@@ -86,8 +86,7 @@ export const TabItem: React.FC<TabItemProps> = ({
   onClose,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [displayTitle, setDisplayTitle] = useState(tab.title);
-  const [displayCwd, setDisplayCwd] = useState(tab.cwd);
+  const [display, setDisplay] = useState({ title: tab.title, cwd: tab.cwd });
 
   // A path title is the working directory, so shorten it; a program title
   // (Claude Code naming its session) is shown as the author intended.
@@ -105,15 +104,14 @@ export const TabItem: React.FC<TabItemProps> = ({
   // drag (no prop reflects that — hence the ResizeObserver).
   const recomputeTruncation = useCallback(() => {
     const container = containerRef.current;
-    const available = container
-      ? Math.floor((container.offsetWidth - chromeWidth) / CHAR_WIDTH)
-      : 0;
-    setDisplayTitle(isPath && container ? shortenPath(tab.title, available) : tab.title);
-
-    const cwdAvailable = container
-      ? Math.floor((container.offsetWidth - chromeWidth) / CWD_CHAR_WIDTH)
-      : 0;
-    setDisplayCwd(container ? shortenPath(tab.cwd, cwdAvailable) : tab.cwd);
+    const width = container ? container.offsetWidth : 0;
+    const available = container ? Math.floor((width - chromeWidth) / CHAR_WIDTH) : 0;
+    const title = isPath && container ? shortenPath(tab.title, available) : tab.title;
+    const cwdAvailable = container ? Math.floor((width - chromeWidth) / CWD_CHAR_WIDTH) : 0;
+    const cwd = container ? shortenPath(tab.cwd, cwdAvailable) : tab.cwd;
+    setDisplay((prev) =>
+      prev.title === title && prev.cwd === cwd ? prev : { title, cwd }
+    );
   }, [tab.title, tab.cwd, isPath, chromeWidth]);
 
   useLayoutEffect(recomputeTruncation, [recomputeTruncation]);
@@ -188,13 +186,13 @@ export const TabItem: React.FC<TabItemProps> = ({
       onMouseDown={(event) => {
         if (event.button === 0) {
           event.preventDefault();
-          onClick();
+          onClick(tab.id);
         }
       }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
-          onClick();
+          onClick(tab.id);
         }
       }}
     >
@@ -207,7 +205,7 @@ export const TabItem: React.FC<TabItemProps> = ({
       {tab.waiting && <span className="waiting-dot" aria-hidden="true" />}
       <div className="tab-text">
         <span className="tab-title" title={tab.title}>
-          {displayTitle}
+          {display.title}
         </span>
         {hasStatusRow && (
           <span
@@ -218,7 +216,7 @@ export const TabItem: React.FC<TabItemProps> = ({
         )}
         {showCwd && (
           <span className="tab-cwd" title={tab.cwd}>
-            {displayCwd}
+            {display.cwd}
           </span>
         )}
       </div>
@@ -226,10 +224,13 @@ export const TabItem: React.FC<TabItemProps> = ({
         className="tab-close"
         aria-label={`Close ${tab.title}`}
         onMouseDown={(event) => event.stopPropagation()}
-        onClick={onClose}
+        onClick={() => onClose(tab.id)}
       >
         ×
       </button>
     </div>
   );
 };
+
+/** Memoized: unrelated app updates and drags of other rows skip the row. */
+export const TabItem = React.memo(TabItemImpl);

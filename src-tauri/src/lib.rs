@@ -186,6 +186,13 @@ fn set_input_strip_checked(enabled: bool) {
     menu::set_input_strip_checked(enabled);
 }
 
+/// Open a link clicked in the terminal (http/https URL or file path) with the
+/// system default browser/application.
+#[tauri::command]
+fn open_terminal_link(target: String) -> Result<(), String> {
+    services::open_terminal_link(&target)
+}
+
 #[tauri::command]
 fn has_active_process(state: State<'_, AppState>, tab_id: String) -> Result<bool, String> {
     Ok(state.tab_manager.has_active_process(&tab_id))
@@ -200,10 +207,13 @@ fn ack_tab_notice(state: State<'_, AppState>, tab_id: String) -> Result<(), Stri
 }
 
 /// The renderer switched tabs. Never errors on an unknown tab: a stale
-/// report is harmless (same contract as `ack_tab_notice`).
+/// report is harmless (same contract as `ack_tab_notice`). The registry
+/// persist touches the disk, so run it on a blocking pool thread instead of
+/// the webview's main event loop.
 #[tauri::command]
-fn set_active_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
-    state.tab_manager.set_active(&tab_id);
+async fn set_active_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+    let manager = state.tab_manager.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || manager.set_active(&tab_id)).await;
     Ok(())
 }
 
@@ -218,9 +228,10 @@ fn resume_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), String> 
 
 /// The restored session's historical user prompts, oldest first, capped at
 /// `HISTORY_CAP`. Empty (not an error) when the tab has no binding, the
-/// transcript is gone, or hooks were never installed.
+/// transcript is gone, or hooks were never installed. The transcript scan
+/// can take milliseconds on a large file, so it runs off the UI thread.
 #[tauri::command]
-fn session_history(
+async fn session_history(
     state: State<'_, AppState>,
     tab_id: String,
 ) -> Result<Vec<HistoryPrompt>, String> {
@@ -234,7 +245,11 @@ fn session_history(
     let Some(path) = history::transcript_for(&binding, &record.cwd) else {
         return Ok(Vec::new());
     };
-    Ok(history::user_prompts(&path, history::HISTORY_CAP))
+    tauri::async_runtime::spawn_blocking(move || {
+        history::user_prompts(&path, history::HISTORY_CAP)
+    })
+    .await
+    .map_err(|err| format!("history load failed: {err}"))
 }
 
 /// Ask the user to confirm quitting, then exit if they do. Shared by both
@@ -407,7 +422,8 @@ pub fn run() {
             set_active_tab,
             resume_tab,
             session_history,
-            set_input_strip_checked
+            set_input_strip_checked,
+            open_terminal_link
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

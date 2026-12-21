@@ -18,7 +18,6 @@ export function getSearchAddon(term: XTerm): SearchAddon {
     addon = new SearchAddon();
     term.loadAddon(addon);
     addons.set(term, addon);
-    hookRenders(term);
   }
   return addon;
 }
@@ -43,16 +42,46 @@ interface TextPatch {
 }
 
 const patches = new WeakMap<XTerm, TextPatch[]>();
-const hooked = new WeakSet<XTerm>();
 const signatures = new WeakMap<XTerm, string>();
 
-function hookRenders(term: XTerm): void {
-  if (hooked.has(term)) return;
-  hooked.add(term);
-  // Scrolling repositions the decorations without a search call; re-apply
-  // once the render pass has moved them. The signature check below keeps
-  // this cheap while unrelated output streams.
-  term.onRender(() => requestAnimationFrame(() => syncMatchTextColors(term)));
+interface RenderHook {
+  frame: number | undefined;
+  dispose: () => void;
+}
+
+const renderHooks = new WeakMap<XTerm, RenderHook>();
+
+/**
+ * Enable/disable the per-render glyph recolor pass. Scrolling repositions the
+ * search decorations without a search call, so an onRender hook re-applies
+ * colors once the render pass has moved them. It only exists while a search
+ * is actually showing matches: terminals without search must not pay a
+ * callback/rAF on every output or scroll frame. Deactivation restores the
+ * patched spans and clears the cached signature.
+ */
+export function setSearchTracking(term: XTerm, active: boolean): void {
+  const existing = renderHooks.get(term);
+  if (active) {
+    if (existing) return;
+    const hook: RenderHook = { frame: undefined, dispose: () => {} };
+    const subscription = term.onRender(() => {
+      if (hook.frame !== undefined) return; // at most one pending rAF
+      hook.frame = requestAnimationFrame(() => {
+        hook.frame = undefined;
+        if (renderHooks.get(term) !== hook) return;
+        syncMatchTextColors(term);
+      });
+    });
+    hook.dispose = () => subscription.dispose();
+    renderHooks.set(term, hook);
+    return;
+  }
+  if (!existing) return;
+  if (existing.frame !== undefined) cancelAnimationFrame(existing.frame);
+  existing.dispose();
+  renderHooks.delete(term);
+  signatures.delete(term);
+  restore(term);
 }
 
 /** Put back every span this feature recolored or split. */

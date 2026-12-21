@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { registerTerm, unregisterTerm } from '../lib/termRegistry';
 import { attachSmartCopy } from '../lib/termCopy';
+import { createTerminalLinkProvider } from '../lib/termLinks';
 import {
   attachImeRecovery,
   attachKeyEncoding,
@@ -45,8 +47,19 @@ interface TerminalProps {
 
 /** Below this the container is hidden (or mid-animation) and cannot be measured. */
 const MIN_SIZE = 10;
+
+function openTerminalLink(target: string): void {
+  void invoke('open_terminal_link', { target }).catch((err) => {
+    console.warn('failed to open terminal link', target, err);
+  });
+}
 /** Debounce so dragging the window does not spam the PTY with resize ioctls. */
 const RESIZE_DEBOUNCE_MS = 60;
+/** Hidden tabs fit after the layout settles instead of reflowing their whole
+    scrollback on every frame of a window/splitter drag. */
+const HIDDEN_FIT_DEBOUNCE_MS = 120;
+/** Shared encoder: onData fires per keystroke/clipboard chunk. */
+const textEncoder = new TextEncoder();
 
 /** Cursor-ups in a replay above which the producer is a repaint-style TUI.
     Plain shell output emits essentially none; ink/Claude Code emits one per
@@ -104,7 +117,7 @@ function classifyReplay(bytes: Uint8Array): ReplayKind {
   return cursorUps > REDRAW_HEAVY_CURSOR_UPS ? 'redraw' : 'plain';
 }
 
-export const Terminal: React.FC<TerminalProps> = ({
+const TerminalImpl: React.FC<TerminalProps> = ({
   tabId,
   isActive,
   fontSize,
@@ -117,7 +130,10 @@ export const Terminal: React.FC<TerminalProps> = ({
   onResize,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const fitRef = useRef<FitAddon | null>(null);
+  // Refit + scroll-intent guard (defined inside the creation effect below; the
+  // font-size and activation effects call it).
+  const fitRef = useRef<(() => void) | null>(null);
+  const hiddenFitTimerRef = useRef<number | undefined>(undefined);
   const termRef = useRef<XTerm | null>(null);
   // The terminal is created once per tab, so the callbacks it calls must not be
   // baked into the effect's dependency list (that would tear down the PTY view
@@ -213,6 +229,14 @@ export const Terminal: React.FC<TerminalProps> = ({
 
     let disposed = false;
     let resizeTimer: number | undefined;
+    let restoreFrame: number | undefined;
+    const clearHiddenFitTimer = () => {
+      if (hiddenFitTimerRef.current !== undefined) {
+        window.clearTimeout(hiddenFitTimerRef.current);
+        hiddenFitTimerRef.current = undefined;
+      }
+    };
+    clearHiddenFitTimer();
 
     const term = new XTerm({
       // registerDecoration (the timeline jump highlight) is proposed API;
@@ -230,14 +254,22 @@ export const Terminal: React.FC<TerminalProps> = ({
       // are reading. The [stripEnabled] effect keeps this in sync live.
       scrollOnUserInput: !stripEnabledRef.current,
       theme: TERM_THEME,
+      // OSC 8 hyperlinks; the backend routes http(s) to the browser and file
+      // paths to the default application (and rejects other schemes).
+      linkHandler: {
+        activate: (_event, text) => openTerminalLink(text),
+        allowNonHttpProtocols: true,
+      },
     });
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(container);
-    fitRef.current = fitAddon;
     termRef.current = term;
     registerTerm(tabId, term);
+    const linkProvider = term.registerLinkProvider(
+      createTerminalLinkProvider(term, (text) => openTerminalLink(text))
+    );
 
     // No WebGL renderer, on purpose. Every tab keeps its terminal mounted (hidden
     // ones use `visibility: hidden` so they stay measurable), so one GL context
@@ -253,7 +285,7 @@ export const Terminal: React.FC<TerminalProps> = ({
     const send = (data: Uint8Array) => callbacks.current.onInput(tabId, data);
 
     term.onData((data) => {
-      send(new TextEncoder().encode(data));
+      send(textEncoder.encode(data));
     });
 
     // WKWebView IME recovery, Shift+Enter's kitty encoding + the Cmd-229
@@ -282,16 +314,73 @@ export const Terminal: React.FC<TerminalProps> = ({
       // A hidden container reports 0x0; fitting it would shrink the PTY and
       // leave the shell wrapping lines for a size nobody can see.
       if (container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) return;
+      const buffer = term.buffer.active;
+      const wasAtBottom = buffer.viewportY >= buffer.baseY;
+      const prevCols = term.cols;
+      const prevRows = term.rows;
       try {
         fitAddon.fit();
       } catch (err) {
         console.debug('fit failed', err);
+        return;
       }
-    };
+      if (term.cols === prevCols && term.rows === prevRows) return;
 
-    // Covers window resizes, tab switches and sidebar changes — no need for a
-    // `window.addEventListener('resize')` that would also hit hidden tabs.
-    const observer = new ResizeObserver(fit);
+      // A reflow during streaming can silently knock the viewport off the
+      // bottom. `term.resize` reflows the buffer and resizes the scroll area
+      // (and, on a row change, the viewport's own height), which clamps the DOM
+      // scrollTop inside xterm's synchronous refresh — the refresh reads the
+      // already-clamped value, sees it equal to its target, and so leaves
+      // `_ignoreNextScrollEvent` unset. The clamped scroll event then arrives
+      // after more output has advanced the buffer, and xterm's `_handleScroll`
+      // turns the mismatch into a negative `scrollLines()`, setting the
+      // buffer's `isUserScrolling` flag. From then on the viewport drifts up a
+      // line per new line once the scrollback is full, until it sits at the top
+      // of the history. WKWebView delivers that stale event reliably, and fit
+      // runs for every mounted terminal (hidden ones included), so a Claude tab
+      // that was following the tail when the window, a splitter or the font
+      // size changed comes back at the top.
+      //
+      // Re-assert the position the viewport had (or was following) across the
+      // next two frames, after the stale event and xterm's own refresh have
+      // run: at the bottom, snap back if the buffer split from the tail;
+      // scrolled up, undo any shift from the post-reflow position.
+      const landing = term.buffer.active.viewportY;
+      const restore = () => {
+        if (disposed) return;
+        const b = term.buffer.active;
+        if (wasAtBottom) {
+          if (b.viewportY < b.baseY) term.scrollToBottom();
+        } else if (b.viewportY !== landing) {
+          term.scrollToLine(landing);
+        }
+      };
+      if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
+      restoreFrame = requestAnimationFrame(() => {
+        restore();
+        if (disposed) return;
+        restoreFrame = requestAnimationFrame(restore);
+      });
+    };
+    fitRef.current = fit;
+
+    // Covers window resizes, tab switches and sidebar changes. The active tab
+    // fits immediately so the grid tracks the drag; hidden tabs wait for the
+    // drag to settle — fitting every mounted tab each frame reflows all their
+    // scrollbacks for a screen nobody is looking at.
+    const onResize = () => {
+      if (isActiveRef.current) {
+        clearHiddenFitTimer();
+        fit();
+        return;
+      }
+      clearHiddenFitTimer();
+      hiddenFitTimerRef.current = window.setTimeout(() => {
+        hiddenFitTimerRef.current = undefined;
+        if (!disposed) fit();
+      }, HIDDEN_FIT_DEBOUNCE_MS);
+    };
+    const observer = new ResizeObserver(onResize);
     observer.observe(container);
     fit();
 
@@ -347,12 +436,15 @@ export const Terminal: React.FC<TerminalProps> = ({
     return () => {
       disposed = true;
       window.clearTimeout(resizeTimer);
+      clearHiddenFitTimer();
+      if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
       observer.disconnect();
       detachTrackpad();
       detachIme();
       detachSmartCopy();
       callbacks.current.detach(tabId);
-      if (fitRef.current === fitAddon) fitRef.current = null;
+      linkProvider.dispose();
+      if (fitRef.current === fit) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;
       unregisterTerm(tabId, term);
       term.dispose();
@@ -373,7 +465,7 @@ export const Terminal: React.FC<TerminalProps> = ({
     if (!container || container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) {
       return;
     }
-    fitRef.current?.fit();
+    fitRef.current?.();
   }, [fontSize]);
 
   // A tab that was hidden gets its box back on activation; ResizeObserver is
@@ -382,8 +474,12 @@ export const Terminal: React.FC<TerminalProps> = ({
   useEffect(() => {
     const container = containerRef.current;
     if (!isActive || !container) return;
+    if (hiddenFitTimerRef.current !== undefined) {
+      window.clearTimeout(hiddenFitTimerRef.current);
+      hiddenFitTimerRef.current = undefined;
+    }
     if (container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) return;
-    fitRef.current?.fit();
+    fitRef.current?.();
     termRef.current?.focus();
   }, [isActive]);
 
@@ -437,3 +533,6 @@ export const Terminal: React.FC<TerminalProps> = ({
     </>
   );
 };
+
+/** Memoized so streaming output in other tabs and splitter drags skip it. */
+export const Terminal = React.memo(TerminalImpl);

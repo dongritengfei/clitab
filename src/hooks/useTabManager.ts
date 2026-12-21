@@ -24,6 +24,7 @@ import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { loadBool, loadNumber, saveBool, saveNumber } from '../lib/prefs';
 import { getTerm } from '../lib/termRegistry';
 import {
+  displayOrder,
   historyEvents,
   MAX_TIMELINE_EVENTS,
   stampQueuedStarts,
@@ -626,23 +627,34 @@ export function useTabManager(): TabManagerState {
 
   const navigateToEvent = useCallback((tabId: string, eventId: number) => {
     const term = getTerm(tabId);
-    const markerMap = markers.current.get(tabId);
-    const marker = markerMap?.get(eventId);
-    // A trimmed line has no valid position anymore: no-op (the UI grays the
-    // event out via staleEvents, but double-guard here).
-    if (!term || !marker || marker.isDisposed) return;
-
-    // Markers are registered when the event's OSC arrives, but ink can
-    // rewrite the anchored line afterwards: a prompt queued mid-turn fires
-    // its OSC at queue time, anchoring on the transient queue display (the
-    // real transcript entry is committed only when the previous turn stops,
-    // arbitrarily later). By click time everything has settled, so relocate
-    // here: a turn-start jumps to where its prompt text actually lives.
+    if (!term) return;
     const events = timelinesRef.current[tabId] ?? [];
     const ev = events.find((e) => e.id === eventId);
-    let line = marker.line;
-    if (ev?.kind === 'turn-start') {
-      line = relocatePromptLine(term, marker.line, ev.msg) ?? line;
+    let line: number;
+    if (ev?.historical) {
+      // Restored-session history rows have no marker: the scrollback they
+      // belonged to died with the previous run. The resumed TUI repaints the
+      // transcript, so locate the prompt entry in the buffer at click time.
+      const located = locateHistoricalPromptLine(term, ev, events);
+      if (located === null) return;
+      line = located;
+    } else {
+      const markerMap = markers.current.get(tabId);
+      const marker = markerMap?.get(eventId);
+      // A trimmed line has no valid position anymore: no-op (the UI grays the
+      // event out via staleEvents, but double-guard here).
+      if (!marker || marker.isDisposed) return;
+
+      // Markers are registered when the event's OSC arrives, but ink can
+      // rewrite the anchored line afterwards: a prompt queued mid-turn fires
+      // its OSC at queue time, anchoring on the transient queue display (the
+      // real transcript entry is committed only when the previous turn stops,
+      // arbitrarily later). By click time everything has settled, so relocate
+      // here: a turn-start jumps to where its prompt text actually lives.
+      line = marker.line;
+      if (ev?.kind === 'turn-start') {
+        line = relocatePromptLine(term, marker.line, ev.msg) ?? line;
+      }
     }
     // Center the target line in the viewport when the buffer allows, so the
     // user sees context above and below it (scrollToLine would pin it to the
@@ -1120,7 +1132,7 @@ function turnStartOffset(term: XTerm, msg: string | null | undefined): number | 
     // response body can quote the prompt's words back (common with short
     // CJK prompts like "再来一次"), and the nearest raw match would then sit
     // mid-response instead of on the entry the user means.
-    if (text.trimStart().startsWith('❯')) return line - cursor;
+    if (isPromptEntryLine(text)) return line - cursor;
     fallback ??= line - cursor;
   }
   return fallback;
@@ -1154,12 +1166,57 @@ function relocatePromptLine(
   let above: number | null = null;
   for (let i = 0; i < buffer.length; i++) {
     const text = buffer.getLine(i)?.translateToString(true);
-    if (!text || !text.trimStart().startsWith('❯')) continue;
+    if (!text || !isPromptEntryLine(text)) continue;
     if (!promptLineMatches(text, needle.probe, needle.whole)) continue;
     if (i > line && below === null) below = i;
     else if (i < line) above = i;
   }
   return below ?? above;
+}
+
+/**
+ * Click-time location for a historical prompt row (no marker: restored tabs
+ * load history before the resumed TUI has repainted, so the target only
+ * exists in the buffer by the time the user clicks). Scans prompt-entry
+ * lines for the message text. Duplicate prompts are aligned from the newest
+ * occurrence — the same order the timeline displays — so older occurrences
+ * trimmed from the scrollback never shift the newer rows.
+ */
+function locateHistoricalPromptLine(
+  term: XTerm,
+  ev: TimelineEvent,
+  events: TimelineEvent[]
+): number | null {
+  const needle = promptProbe(ev.msg);
+  if (!needle) return null;
+  const buffer = term.buffer.active;
+  const hits: number[] = [];
+  for (let i = 0; i < buffer.length; i++) {
+    const text = buffer.getLine(i)?.translateToString(true);
+    if (!text || !isPromptEntryLine(text)) continue;
+    if (promptLineMatches(text, needle.probe, needle.whole)) hits.push(i);
+  }
+  if (hits.length === 0) return null;
+  if (hits.length === 1) return hits[0] ?? null;
+  const samePrompt = displayOrder(events).filter((candidate) => {
+    if (candidate.kind !== 'turn-start') return false;
+    const other = promptProbe(candidate.msg);
+    return other?.probe === needle.probe && other.whole === needle.whole;
+  });
+  const index = samePrompt.findIndex((candidate) => candidate.id === ev.id);
+  if (index < 0) return hits[hits.length - 1] ?? null;
+  const fromEnd = samePrompt.length - 1 - index;
+  return hits[hits.length - 1 - fromEnd] ?? null;
+}
+
+/**
+ * A TUI transcript entry line showing a user prompt: Claude Code prefixes it
+ * with "❯ ", Qoder CLI with " > ". Prompt-entry matches win over bare text
+ * matches because the response body can quote the prompt back.
+ */
+function isPromptEntryLine(text: string): boolean {
+  const trimmed = text.trimStart();
+  return trimmed.startsWith('❯') || /^>\s/.test(trimmed);
 }
 
 /** Substring match with word-boundary guards, so an ink chrome line like

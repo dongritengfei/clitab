@@ -31,8 +31,8 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
   same names, and the agent session you were in resumes where it stopped
   (the active tab automatically, the others on first click); an agent you
   had launched but never prompted comes back as a fresh launch. Restored
-  sessions show their earlier prompts as display-only **History** rows in
-  the timeline.
+  sessions show their earlier prompts as **History** rows in the timeline;
+  clicking one jumps to that prompt in the resumed terminal.
 - **Pinned input strip** — scroll up to read and the terminal's bottom rows
   stay on screen as a live, typeable mirror: answer long agent questions
   without losing your place. `⌘⇧B` moves the caret in and out; Tab

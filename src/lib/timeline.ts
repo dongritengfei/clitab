@@ -29,8 +29,9 @@ export interface TimelineEvent {
    *  keeps `queued`). Display prefers this over `at` (the queue time). */
   startedAt?: number | null;
   /** Loaded from a resumed session's transcript after a restore: predates
-   *  this app run and is display-only — there is no terminal line to jump
-   *  to. Historical rows carry negative `id`s (see `historyEvents`). */
+   *  this app run, so it has no live marker — click-navigation locates the
+   *  prompt entry in the resumed terminal buffer by text instead. Historical
+   *  rows carry negative `id`s (see `historyEvents`). */
   historical?: boolean;
 }
 
@@ -157,10 +158,11 @@ export function displayOrder(events: TimelineEvent[]): TimelineEvent[] {
 }
 
 /**
- * Transcript prompts as display-only timeline rows. Ids are negative so they
- * can never collide with the tracker's positive ids in the same per-tab array
- * (markers, stale keys and click-navigation all key on positive ids). Arrival
- * order puts history first; `displayOrder` sorts by timestamp anyway.
+ * Transcript prompts as timeline rows. Ids are negative so they can never
+ * collide with the tracker's positive ids in the same per-tab array
+ * (markers and stale keys key on positive ids; historical rows navigate by
+ * locating their prompt text in the terminal buffer). Arrival order puts
+ * history first; `displayOrder` sorts by timestamp anyway.
  */
 export function historyEvents(prompts: HistoryPrompt[]): TimelineEvent[] {
   return prompts.map((prompt, index) => ({

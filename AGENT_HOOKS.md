@@ -80,9 +80,10 @@ relaunched instead — a fresh session, the screen the user left behind.
 - After a resume, the timeline prepends the session's historical user prompts,
   parsed from the transcript JSONL (strict rule: plain-string
   `message.content`, non-sidechain `type:"user"` records, injected wrappers
-  like `<task-notification>` excluded). These **History** rows are
-  display-only — the scrollback they belonged to is gone, so there is nothing
-  to jump to.
+  like `<task-notification>` excluded). These **History** rows stay
+  clickable: the resumed TUI repaints its transcript, so clicking one locates
+  the prompt entry in the terminal buffer and jumps to it (no-op when the
+  prompt is no longer in the buffer).
 - Degradation is silent at every step: hooks not (re)installed or missing jq
   ⇒ no binding ⇒ tabs still restore, relaunching the plain agent when the
   launch signal recorded its kind; deleted transcript ⇒ the plain agent is

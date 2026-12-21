@@ -585,7 +585,7 @@ body.splitting * {
   color: #cdd6f4;
 }
 
-.timeline-event:hover:not(.stale):not(.historical) {
+.timeline-event:hover:not(.stale) {
   background: #1e1e2e;
 }
 
@@ -641,11 +641,10 @@ body.splitting * {
   cursor: default;
 }
 
-/* Restored-session history: visible for reading, but the terminal line it
-   belonged to died with the previous run — nothing to jump to. */
+/* Restored-session history: distinct from live rows, clickable once the
+   resumed TUI has repainted the prompt back into the terminal buffer. */
 .timeline-event.historical {
-  opacity: 0.55;
-  cursor: default;
+  opacity: 0.75;
 }
 
 .timeline-empty {

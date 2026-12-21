@@ -47,11 +47,11 @@ const TimelineRow = React.memo(function TimelineRow({ ev, stale, onNavigate }: T
       className={`timeline-event kind-${ev.kind}${stale ? ' stale' : ''}${
         historical ? ' historical' : ''
       }`}
-      disabled={stale || historical}
+      disabled={stale}
       onClick={() => onNavigate(ev.id)}
       title={
         historical
-          ? "From the resumed session's transcript — predates this app run"
+          ? "Jump to this prompt in the resumed terminal (from the session's transcript)"
           : stale
             ? 'This point has scrolled out of the terminal history'
             : 'Jump to this point in the terminal'

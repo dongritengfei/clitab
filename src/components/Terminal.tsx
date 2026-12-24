@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Terminal as XTerm } from '@xterm/xterm';
+import { Terminal as XTerm, type IMarker } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { registerTerm, unregisterTerm } from '../lib/termRegistry';
@@ -13,6 +13,7 @@ import {
   TERM_FONT_FAMILY,
   TERM_THEME,
 } from '../lib/termInput';
+import { isProgrammaticScroll, scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
 import { InputStrip, type InputStripHandle } from './InputStrip';
 
 interface TerminalProps {
@@ -22,9 +23,8 @@ interface TerminalProps {
    * useTabManager). Changes apply live via `options.fontSize` + refit. */
   fontSize: number;
   /** View ▸ Pinned Input Strip: master switch for the bottom mirror strip.
-   * While on, typing never snaps a scrolled-up viewport to the bottom (the
-   * live input line is readable in the strip); while off, xterm's native
-   * scroll-on-input is restored. */
+   * It shows while reading history so the live input line stays visible and
+   * typeable; typing itself never moves the viewport either way. */
   stripEnabled: boolean;
   /** Each increment (⌘⇧B, from useTabManager) is a fresh request to pin the
    * strip visible and move the caret into it. */
@@ -60,6 +60,58 @@ const RESIZE_DEBOUNCE_MS = 60;
 const HIDDEN_FIT_DEBOUNCE_MS = 120;
 /** Shared encoder: onData fires per keystroke/clipboard chunk. */
 const textEncoder = new TextEncoder();
+
+/** How long the scrollback-limit notice stays on screen. */
+const HISTORY_NOTICE_MS = 4000;
+
+/** Bytes that submit input or interrupt the program. Typing and editing keys
+ * (arrows, backspace, IME commits, Shift+Enter's kitty sequence) are not in
+ * this set: they must not move a detached viewport. Enter, Ctrl+C/D/Z/\ are
+ * deliberate actions whose reaction the user wants to see, so the view jumps
+ * back to the tail and resumes following. */
+const SUBMIT_OR_INTERRUPT = new Set([0x0d, 0x0a, 0x03, 0x04, 0x1a, 0x1c]);
+
+const BRACKETED_PASTE_START = [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]; // ESC[200~
+const BRACKETED_PASTE_END = [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]; // ESC[201~
+
+function matchesBytes(data: Uint8Array, offset: number, pattern: number[]): boolean {
+  if (offset < 0 || offset + pattern.length > data.length) return false;
+  for (let i = 0; i < pattern.length; i++) {
+    if (data[offset + i] !== pattern[i]) return false;
+  }
+  return true;
+}
+
+function isBracketedPaste(data: Uint8Array): boolean {
+  return (
+    matchesBytes(data, 0, BRACKETED_PASTE_START) &&
+    matchesBytes(data, data.length - BRACKETED_PASTE_END.length, BRACKETED_PASTE_END)
+  );
+}
+
+function isSubmitOrInterrupt(data: Uint8Array): boolean {
+  // A bracketed paste is editing input — the program decides whether its
+  // newlines submit or just insert text; it must not yank a detached view.
+  if (isBracketedPaste(data)) return false;
+  for (let i = 0; i < data.length; i++) {
+    const byte = data[i];
+    if (byte === undefined || !SUBMIT_OR_INTERRUPT.has(byte)) continue;
+    // Alt/Option+Enter sends ESC CR (inserts a newline in many TUIs).
+    if (i > 0 && data[i - 1] === 0x1b) continue;
+    return true;
+  }
+  return false;
+}
+
+/** CSI 3J clears the scrollback; `clear` and full-screen resets emit it. */
+const SCROLLBACK_CLEAR = [0x1b, 0x5b, 0x33, 0x4a];
+/** A scrollback clear invalidates the viewport's cached scroll geometry; its
+    refresh is deferred to a rAF, so a scroll event clamped to the new height
+    can arrive after fresh output has already advanced the buffer. Keep
+    re-asserting follow for this long (cancelled by any real scroll input) so
+    that stale event cannot detach a view that was at the bottom. */
+const CLEAR_FOLLOW_GUARD_MS = 200;
+const GUARD_CANCEL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End']);
 
 /** Cursor-ups in a replay above which the producer is a repaint-style TUI.
     Plain shell output emits essentially none; ink/Claude Code emits one per
@@ -172,6 +224,17 @@ const TerminalImpl: React.FC<TerminalProps> = ({
   // A ⌘⇧B focus request that arrived before the mirror existed.
   const stripFocusPendingRef = useRef(false);
 
+  /* Follow-tail state: while detached, arriving output shows the pill; the
+     strip's rendered height offsets the pill above it. The follow logic lives
+     in the creation effect (it owns the terminal); JSX callbacks reach it
+     through jumpToBottomRef, and every input path (primary + strip mirror)
+     goes through sendRef. */
+  const [pillVisible, setPillVisible] = useState(false);
+  const [historyNoticeVisible, setHistoryNoticeVisible] = useState(false);
+  const [stripHeight, setStripHeight] = useState(0);
+  const jumpToBottomRef = useRef<(() => void) | null>(null);
+  const sendRef = useRef<(data: Uint8Array) => void>(() => {});
+
   const evaluateStrip = useCallback(() => {
     const term = termRef.current;
     let visible = false;
@@ -218,10 +281,12 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     evaluateStripRef.current();
   }, []);
 
-  const sendToPty = useCallback(
-    (data: Uint8Array) => callbacks.current.onInput(tabId, data),
-    [tabId]
-  );
+  const sendToPty = useCallback((data: Uint8Array) => sendRef.current(data), []);
+
+  const onPillClick = useCallback(() => {
+    jumpToBottomRef.current?.();
+    termRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -230,6 +295,12 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     let disposed = false;
     let resizeTimer: number | undefined;
     let restoreFrame: number | undefined;
+    let evictionTimer: number | undefined;
+    let noticeTimer: number | undefined;
+    let clearGuardFrame: number | undefined;
+    let clearGuardUntil = 0;
+    let fitGuardUntil = 0;
+    let scrollbackClearTail = new Uint8Array(0);
     const clearHiddenFitTimer = () => {
       if (hiddenFitTimerRef.current !== undefined) {
         window.clearTimeout(hiddenFitTimerRef.current);
@@ -248,11 +319,10 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // cell metrics are what make the overlay pixel-align with this screen.
       fontFamily: TERM_FONT_FAMILY,
       scrollback: 5000,
-      // With the pinned input strip enabled, typing while scrolled up must
-      // not snap the viewport to the bottom — the live input line is readable
-      // (and typeable) in the strip, and the whole point is staying where you
-      // are reading. The [stripEnabled] effect keeps this in sync live.
-      scrollOnUserInput: !stripEnabledRef.current,
+      // Typing/editing never snaps a detached viewport back to the bottom:
+      // normal text and cursor keys stay where the user is reading; Enter and
+      // interrupts re-attach explicitly (SUBMIT_OR_INTERRUPT in the send path).
+      scrollOnUserInput: false,
       theme: TERM_THEME,
       // OSC 8 hyperlinks; the backend routes http(s) to the browser and file
       // paths to the default application (and rejects other schemes).
@@ -281,8 +351,184 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     // object`. The DOM renderer has no context budget and nothing to swap; reach
     // for @xterm/addon-canvas (2D canvas, no GL context) if output ever gets slow.
 
+    /* Follow-tail state machine (product rules):
+       - at the bottom (following): new output keeps the view at the tail;
+       - any user scroll/jump away from the bottom detaches: the view stays on
+         the lines being read while output accumulates below, and the pill
+         appears as soon as new output arrives;
+       - reaching the exact bottom again re-attaches (wheel/scrollbar/keyboard,
+         pill click, ⌘↓, timeline/search landing on the tail, Enter/interrupt
+         input) and following resumes, even while output streams;
+       - alt-screen apps own their screen and keep xterm's native behavior;
+       - if the anchored lines are trimmed out of a full scrollback, jump to
+         the tail, re-attach and show a short notice.
+       Detached output stability comes from xterm's own isUserScrolling flag
+       (set by an upward scroll, cleared only by reaching the bottom). The
+       anchor marker sits on the top visible line, so scrollback trimming
+       disposing it is the exact signal that the content being read is gone. */
+    let pillShown = false;
+    let anchorMarker: IMarker | null = null;
+    let evictionPending = false;
+
+    const setPill = (visible: boolean) => {
+      if (pillShown === visible) return;
+      pillShown = visible;
+      if (!disposed) setPillVisible(visible);
+    };
+
+    const showHistoryNotice = () => {
+      if (disposed) return;
+      setHistoryNoticeVisible(true);
+      if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
+      noticeTimer = window.setTimeout(() => {
+        noticeTimer = undefined;
+        if (!disposed) setHistoryNoticeVisible(false);
+      }, HISTORY_NOTICE_MS);
+    };
+
+    const cancelClearGuard = () => {
+      clearGuardUntil = 0;
+      if (clearGuardFrame !== undefined) {
+        cancelAnimationFrame(clearGuardFrame);
+        clearGuardFrame = undefined;
+      }
+    };
+
+    const restoreFollowingAfterClear = () => {
+      clearGuardFrame = undefined;
+      if (disposed || performance.now() > clearGuardUntil) return;
+      const buffer = term.buffer.active;
+      if (buffer.type !== 'alternate' && buffer.viewportY + term.rows < buffer.length) {
+        scrollToBottomNow(term);
+        syncFollow(false);
+        evaluateStripRef.current();
+      }
+      clearGuardFrame = requestAnimationFrame(restoreFollowingAfterClear);
+    };
+
+    const holdFollowingThroughClear = () => {
+      clearGuardUntil = performance.now() + CLEAR_FOLLOW_GUARD_MS;
+      if (clearGuardFrame === undefined) {
+        clearGuardFrame = requestAnimationFrame(restoreFollowingAfterClear);
+      }
+    };
+
+    const scanForScrollbackClear = (chunk: Uint8Array): boolean => {
+      const prev = scrollbackClearTail;
+      const total = prev.length + chunk.length;
+      let found = false;
+      for (let i = 0; i + SCROLLBACK_CLEAR.length <= total; i++) {
+        let match = true;
+        for (let j = 0; j < SCROLLBACK_CLEAR.length; j++) {
+          const k = i + j;
+          const byte = k < prev.length ? prev[k] : chunk[k - prev.length];
+          if (byte !== SCROLLBACK_CLEAR[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          found = true;
+          break;
+        }
+      }
+      const keep = Math.min(SCROLLBACK_CLEAR.length - 1, total);
+      const tail = new Uint8Array(keep);
+      for (let i = 0; i < keep; i++) {
+        const k = total - keep + i;
+        tail[i] = (k < prev.length ? prev[k] : chunk[k - prev.length]) ?? 0;
+      }
+      scrollbackClearTail = tail;
+      return found;
+    };
+
+    const clearAnchor = () => {
+      const marker = anchorMarker;
+      anchorMarker = null;
+      marker?.dispose();
+    };
+
+    const anchorAtViewportTop = () => {
+      clearAnchor();
+      const buffer = term.buffer.active;
+      // Offset is relative to the cursor line; the resulting marker.line
+      // equals the top visible line (viewportY) and decrements with trims.
+      const marker = term.registerMarker(buffer.viewportY - (buffer.baseY + buffer.cursorY));
+      if (!marker) return;
+      anchorMarker = marker;
+      marker.onDispose(() => {
+        if (anchorMarker !== marker) return;
+        anchorMarker = null;
+        evictionPending = true;
+        if (evictionTimer !== undefined) return;
+        evictionTimer = window.setTimeout(() => {
+          evictionTimer = undefined;
+          flushEviction();
+        }, 0);
+      });
+    };
+
+    const syncFollow = (liveOutput: boolean) => {
+      if (disposed) return;
+      const buffer = term.buffer.active;
+      if (buffer.type === 'alternate') {
+        clearAnchor();
+        setPill(false);
+        return;
+      }
+      const awayFromBottom = buffer.viewportY + term.rows < buffer.length;
+      if (!awayFromBottom) {
+        clearAnchor();
+        setPill(false);
+        return;
+      }
+      if (liveOutput) setPill(true);
+      if (evictionPending) return;
+      // Output-induced trims shift both ydisp and the marker by the same
+      // amount, so equality means the view still holds the same lines; any
+      // mismatch (user scroll, jump, reflow) re-anchors to what is visible.
+      if (!anchorMarker || anchorMarker.isDisposed || anchorMarker.line !== buffer.viewportY) {
+        anchorAtViewportTop();
+      }
+    };
+
+    const jumpToBottom = () => {
+      if (disposed) return;
+      if (term.buffer.active.type === 'alternate') return;
+      evictionPending = false;
+      clearAnchor();
+      setPill(false);
+      scrollToBottomNow(term);
+      syncFollow(false);
+      evaluateStripRef.current();
+    };
+    jumpToBottomRef.current = jumpToBottom;
+
+    function flushEviction() {
+      if (disposed || !evictionPending) return;
+      evictionPending = false;
+      const buffer = term.buffer.active;
+      if (buffer.type === 'alternate') return;
+      // The marker can also be disposed by a screen reset; a reset leaves the
+      // viewport at the bottom, where there is nothing to recover from.
+      if (buffer.viewportY + term.rows >= buffer.length) return;
+      clearAnchor();
+      setPill(false);
+      scrollToBottomNow(term);
+      syncFollow(false);
+      evaluateStripRef.current();
+      showHistoryNotice();
+    }
+
     // Byte path shared by every input patch below (and by the strip mirror).
-    const send = (data: Uint8Array) => callbacks.current.onInput(tabId, data);
+    // Submitting or interrupting is a deliberate action whose reaction the
+    // user wants to see: re-attach before the bytes go out so the response
+    // follows the tail. Typing/editing leaves a detached viewport alone.
+    const send = (data: Uint8Array) => {
+      if (isSubmitOrInterrupt(data)) jumpToBottom();
+      callbacks.current.onInput(tabId, data);
+    };
+    sendRef.current = send;
 
     term.onData((data) => {
       send(textEncoder.encode(data));
@@ -296,8 +542,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // Same rules as the View-menu action (useTabManager): alternate-screen
       // apps own their screen and have no history to jump through.
       if (term.buffer.active.type === 'alternate') return;
-      if (edge === 'top') term.scrollToTop();
-      else term.scrollToBottom();
+      if (edge === 'top') scrollToTopNow(term);
+      else scrollToBottomNow(term);
     });
     const detachTrackpad = attachTrackpadFilter(container);
     const detachSmartCopy = attachSmartCopy(container, term, () => tuiSessionRef.current);
@@ -313,8 +559,70 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       }, RESIZE_DEBOUNCE_MS);
     });
 
-    // Scroll position is the strip's primary visibility input.
-    term.onScroll(() => evaluateStripRef.current());
+    // Scroll position drives both the strip's visibility and the follow state.
+    term.onScroll(() => {
+      syncFollow(false);
+      evaluateStripRef.current();
+    });
+    // Native viewport scrolls (scrollbar drag, PageUp/PageDown, smooth scroll)
+    // reach the buffer through xterm's internal request path with the buffer
+    // scroll event suppressed, so term.onScroll alone misses them.
+    const viewport = container.querySelector('.xterm-viewport');
+    const clearViewportIgnoreFlag = () => {
+      const vp = (term as unknown as {
+        _core?: { viewport?: { _ignoreNextScrollEvent?: boolean } };
+      })._core?.viewport;
+      if (vp) vp._ignoreNextScrollEvent = false;
+    };
+    const onViewportScroll = () => {
+      const buffer = term.buffer.active;
+      if (buffer.type !== 'alternate' && viewport) {
+        if (performance.now() < clearGuardUntil) {
+          if (buffer.viewportY + term.rows < buffer.length) {
+            scrollToBottomNow(term);
+            syncFollow(false);
+            evaluateStripRef.current();
+            return;
+          }
+        } else if (performance.now() >= fitGuardUntil && !isProgrammaticScroll(term)) {
+          // A streaming buffer can advance faster than the viewport's DOM
+          // scroll height refresh; a drag to the visual bottom then lands a
+          // few lines short of ybase. Treat the DOM's scroll bottom as the
+          // live bottom and re-attach to the true tail.
+          const atDomBottom =
+            viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
+          if (atDomBottom && buffer.viewportY + term.rows < buffer.length) {
+            scrollToBottomNow(term);
+            syncFollow(false);
+            evaluateStripRef.current();
+            return;
+          }
+        }
+      }
+      syncFollow(false);
+      evaluateStripRef.current();
+    };
+    viewport?.addEventListener('scroll', onViewportScroll, { passive: true });
+    const onUserScrollWheel = () => {
+      cancelClearGuard();
+      clearViewportIgnoreFlag();
+    };
+    const onUserScrollPointer = (event: Event) => {
+      // A press on the viewport itself (its scrollbar / track) starts a drag.
+      if (event.target === viewport) {
+        clearViewportIgnoreFlag();
+      }
+    };
+    const onUserScrollKeyDown = (event: KeyboardEvent) => {
+      if (GUARD_CANCEL_KEYS.has(event.key)) {
+        cancelClearGuard();
+        clearViewportIgnoreFlag();
+      }
+    };
+    container.addEventListener('wheel', onUserScrollWheel, { capture: true, passive: true });
+    viewport?.addEventListener('pointerdown', onUserScrollPointer, { capture: true, passive: true });
+    viewport?.addEventListener('mousedown', onUserScrollPointer, { capture: true, passive: true });
+    container.addEventListener('keydown', onUserScrollKeyDown, { capture: true });
 
     const fit = () => {
       // A hidden container reports 0x0; fitting it would shrink the PTY and
@@ -352,6 +660,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // run: at the bottom, snap back if the buffer split from the tail;
       // scrolled up, undo any shift from the post-reflow position.
       const landing = term.buffer.active.viewportY;
+      if (!wasAtBottom) fitGuardUntil = performance.now() + 100;
       const restore = () => {
         if (disposed) return;
         const b = term.buffer.active;
@@ -360,6 +669,9 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         } else if (b.viewportY !== landing) {
           term.scrollToLine(landing);
         }
+        // A reflow can shift lines under the anchor marker without a scroll;
+        // re-derive the follow state (cheap and idempotent).
+        syncFollow(false);
       };
       if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
       restoreFrame = requestAnimationFrame(() => {
@@ -414,11 +726,20 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         if (disposed) return;
         if (!isReplay) {
           // Live chunks and fences; xterm runs the callback after this write
-          // and everything queued before it has been parsed. The strip
-          // re-evaluation piggybacks on the same ordering guarantee: buffer
-          // transitions (alt-screen entry/exit) are settled when it runs.
+          // and everything queued before it has been parsed. Follow state and
+          // strip visibility piggyback on the same ordering guarantee: buffer
+          // transitions (alt-screen entry/exit, scrollback trims) are settled.
+          const clearsScrollback = scanForScrollbackClear(chunk);
+          if (clearsScrollback) {
+            const before = term.buffer.active;
+            if (before.type !== 'alternate' && before.viewportY + term.rows >= before.length) {
+              holdFollowingThroughClear();
+            }
+          }
           term.write(chunk, () => {
             done?.();
+            flushEviction();
+            syncFollow(chunk.byteLength > 0);
             evaluateStripRef.current();
           });
           feedStrip(chunk);
@@ -444,7 +765,19 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       window.clearTimeout(resizeTimer);
       clearHiddenFitTimer();
       if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
+      if (evictionTimer !== undefined) window.clearTimeout(evictionTimer);
+      if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
+      cancelClearGuard();
+      evictionPending = false;
+      clearAnchor();
+      if (jumpToBottomRef.current === jumpToBottom) jumpToBottomRef.current = null;
+      if (sendRef.current === send) sendRef.current = () => {};
       observer.disconnect();
+      viewport?.removeEventListener('scroll', onViewportScroll);
+      container.removeEventListener('wheel', onUserScrollWheel, { capture: true });
+      viewport?.removeEventListener('pointerdown', onUserScrollPointer, { capture: true });
+      viewport?.removeEventListener('mousedown', onUserScrollPointer, { capture: true });
+      container.removeEventListener('keydown', onUserScrollKeyDown, { capture: true });
       detachTrackpad();
       detachIme();
       detachSmartCopy();
@@ -489,15 +822,18 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     termRef.current?.focus();
   }, [isActive]);
 
-  // Strip master switch (View ▸ Pinned Input Strip): rebind xterm's
-  // scroll-on-input and re-derive visibility. With the strip off, native
-  // snapping must come back — typed text would otherwise be invisible while
-  // scrolled up, with no strip to read it in.
+  // Strip master switch (View ▸ Pinned Input Strip): re-derive visibility.
+  // Typing never moves a detached viewport, strip or no strip — Enter and
+  // interrupts re-attach explicitly in the send path.
   useEffect(() => {
-    const term = termRef.current;
-    if (term) term.options.scrollOnUserInput = !stripEnabled;
     evaluateStripRef.current();
   }, [stripEnabled]);
+
+  // The pill sits above the strip while the strip is showing; clear the
+  // remembered height when the strip goes away.
+  useEffect(() => {
+    if (!stripVisible) setStripHeight(0);
+  }, [stripVisible]);
 
   // The strip only exists for the active tab; a switch tears it down (its
   // mirror disposes) and the next scroll-away on the new tab recreates it.
@@ -525,8 +861,23 @@ const TerminalImpl: React.FC<TerminalProps> = ({
   }, [stripFocusNonce]);
 
   return (
-    <>
+    <div className="terminal-pane">
       <div ref={containerRef} className="terminal-container" />
+      {pillVisible && (
+        <button
+          type="button"
+          className="new-output-pill"
+          style={{ bottom: (stripVisible ? stripHeight : 0) + 16 }}
+          onClick={onPillClick}
+        >
+          New output <span aria-hidden="true">↓</span>
+        </button>
+      )}
+      {historyNoticeVisible && (
+        <div className="terminal-notice" role="status">
+          Scrollback limit reached — jumped to latest output
+        </div>
+      )}
       {stripVisible && termRef.current && (
         <InputStrip
           primary={termRef.current}
@@ -534,9 +885,10 @@ const TerminalImpl: React.FC<TerminalProps> = ({
           send={sendToPty}
           onReady={onStripReady}
           onPinnedChange={onStripPinnedChange}
+          onHeightChange={setStripHeight}
         />
       )}
-    </>
+    </div>
   );
 };
 

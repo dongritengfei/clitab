@@ -312,6 +312,13 @@ body.splitting * {
   pointer-events: auto;
 }
 
+/* Positioned context for the terminal, the input strip and the floating
+   follow pill/notice; fills the wrapper's content box. */
+.terminal-pane {
+  position: absolute;
+  inset: 0;
+}
+
 /* Error Banner */
 .error-banner {
   position: absolute;
@@ -439,6 +446,70 @@ body.splitting * {
    scrollbar would be decoration only. */
 .input-strip .xterm-viewport {
   overflow-y: hidden !important;
+}
+
+/* "New output ↓" floating pill: appears bottom-right while detached and new
+   output has arrived; stays until the view re-attaches at the bottom. The
+   inline bottom offset lifts it above the input strip when one is showing. */
+.new-output-pill {
+  position: absolute;
+  right: 16px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid #45475a;
+  border-radius: 999px;
+  background: #313244;
+  color: #cdd6f4;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  transition: background 120ms ease;
+}
+
+.new-output-pill:hover {
+  background: #45475a;
+}
+
+.new-output-pill:focus-visible {
+  outline: 2px solid #89b4fa;
+  outline-offset: 2px;
+}
+
+/* Transient notice when the anchored scrollback content was trimmed away
+   (scrollback limit) and the view jumped to the latest output. */
+.terminal-notice {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 6px 12px;
+  border: 1px solid #45475a;
+  border-radius: 6px;
+  background: rgba(49, 50, 68, 0.95);
+  color: #cdd6f4;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: terminal-notice-in 140ms ease-out;
+}
+
+@keyframes terminal-notice-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
 }
 
 /* Empty State */

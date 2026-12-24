@@ -23,6 +23,7 @@ import {
 import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { loadBool, loadNumber, saveBool, saveNumber } from '../lib/prefs';
 import { getTerm } from '../lib/termRegistry';
+import { scrollLinesNow, scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
 import {
   displayOrder,
   historyEvents,
@@ -527,8 +528,8 @@ export function useTabManager(): TabManagerState {
       if (active instanceof HTMLElement && active.closest('.input-strip')) {
         focusActiveTerminal();
       }
-      if (edge === 'top') term.scrollToTop();
-      else term.scrollToBottom();
+      if (edge === 'top') scrollToTopNow(term);
+      else scrollToBottomNow(term);
     },
     [focusActiveTerminal]
   );
@@ -665,7 +666,7 @@ export function useTabManager(): TabManagerState {
       Math.max(0, line - Math.floor(term.rows / 2)),
       Math.max(0, buffer.length - term.rows)
     );
-    term.scrollLines(centered - buffer.viewportY);
+    scrollLinesNow(term, centered - buffer.viewportY);
 
     // Replace a still-showing highlight from a previous jump, so rapid clicks
     // never leave ghost decorations or timers behind.

@@ -9,6 +9,7 @@ import {
   TERM_THEME,
   type SendBytes,
 } from '../lib/termInput';
+import { scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
 
 /**
  * Imperative bridge to the parent (Terminal.tsx). The mirror only exists
@@ -44,6 +45,8 @@ interface InputStripProps {
   /** The mirror gained/lost keyboard focus. The parent pins the strip
    * visible while it is focused, even at the bottom of the scrollback. */
   onPinnedChange: (pinned: boolean) => void;
+  /** Rendered strip height in px, for overlays positioned above it. */
+  onHeightChange?: (height: number) => void;
 }
 
 /* Automatic height: the strip shows the live input region — the contiguous
@@ -166,6 +169,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
   send,
   onReady,
   onPinnedChange,
+  onHeightChange,
 }) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
@@ -175,8 +179,8 @@ export const InputStrip: React.FC<InputStripProps> = ({
   const snapshotLanded = useRef(false);
   // This component mounts once per strip appearance; props are read through a
   // ref so the creation effect never re-runs (same pattern as Terminal.tsx).
-  const props = useRef({ fontSize, send, onReady, onPinnedChange });
-  props.current = { fontSize, send, onReady, onPinnedChange };
+  const props = useRef({ fontSize, send, onReady, onPinnedChange, onHeightChange });
+  props.current = { fontSize, send, onReady, onPinnedChange, onHeightChange };
 
   // Rendered height in px: content rows quantized to the row grid (see the
   // lifecycle effect's autoSize). 0 until the first measurement right after
@@ -201,6 +205,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
     let focusRequested = false;
     let scanTimer: number | undefined;
     let lastScanAt = -Infinity;
+    let lastReportedHeight = -1;
     const detachers: (() => void)[] = [];
     snapshotLanded.current = false;
     pending.current = [];
@@ -251,7 +256,12 @@ export const InputStrip: React.FC<InputStripProps> = ({
       // over the primary's (pixel-matched overlay).
       inner.style.bottom = `${offset - geo.shiftCells * cellH}px`;
       inner.style.left = `${Math.max(0, screenRect.left - hostRect.left)}px`;
-      setHeight(offset + 1 + geo.rows * cellH);
+      const nextHeight = offset + 1 + geo.rows * cellH;
+      setHeight(nextHeight);
+      if (nextHeight !== lastReportedHeight) {
+        lastReportedHeight = nextHeight;
+        props.current.onHeightChange?.(nextHeight);
+      }
     };
     autoSizeRef.current = autoSize;
     const scheduleScan = () => {
@@ -364,8 +374,8 @@ export const InputStrip: React.FC<InputStripProps> = ({
         // Jumping to the bottom returns to the live terminal: move the caret
         // back so the strip unpins and hides at the scroll bottom.
         primary.focus();
-        if (edge === 'top') primary.scrollToTop();
-        else primary.scrollToBottom();
+        if (edge === 'top') scrollToTopNow(primary);
+        else scrollToBottomNow(primary);
       });
       detachers.push(attachImeRecovery(inner, sendBytes));
       detachers.push(attachTrackpadFilter(host));

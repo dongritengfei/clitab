@@ -14,7 +14,19 @@ import {
   TERM_FONT_FAMILY,
   TERM_THEME,
 } from '../lib/termInput';
-import { isProgrammaticScroll, scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
+import {
+  isProgrammaticScroll,
+  scrollLinesNow,
+  scrollToBottomNow,
+  scrollToLineNow,
+  scrollToTopNow,
+} from '../lib/termScroll';
+import {
+  captureContentAnchor,
+  fallbackContentAnchorTarget,
+  findContentAnchorTarget,
+  type ContentAnchor,
+} from '../lib/termAnchor';
 import { InputStrip, type InputStripHandle } from './InputStrip';
 
 interface TerminalProps {
@@ -64,6 +76,31 @@ const RESIZE_DEBOUNCE_MS = 60;
 const HIDDEN_FIT_DEBOUNCE_MS = 120;
 /** Shared encoder: onData fires per keystroke/clipboard chunk. */
 const textEncoder = new TextEncoder();
+
+type InternalLineList = {
+  get(index: number): unknown;
+  length: number;
+};
+type FitAnchorLine = {
+  lines: InternalLineList;
+  line: unknown;
+};
+
+function getInternalLines(term: XTerm): InternalLineList | null {
+  const lines = (term as unknown as {
+    _core?: { _bufferService?: { buffer?: { lines?: InternalLineList } } };
+  })._core?._bufferService?.buffer?.lines;
+  if (!lines || typeof lines.get !== 'function') return null;
+  return lines;
+}
+
+function findFitAnchorLine(anchor: FitAnchorLine): number {
+  const { lines, line } = anchor;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines.get(i) === line) return i;
+  }
+  return -1;
+}
 
 /** How long the scrollback-limit notice stays on screen. */
 const HISTORY_NOTICE_MS = 4000;
@@ -116,6 +153,18 @@ const SCROLLBACK_CLEAR = [0x1b, 0x5b, 0x33, 0x4a];
     that stale event cannot detach a view that was at the bottom. */
 const CLEAR_FOLLOW_GUARD_MS = 200;
 const GUARD_CANCEL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End']);
+/** A resize-triggered repaint (CSI 3J + full re-emit) arrives shortly after
+    fit(). Only resets in that window are treated as the window resize. */
+const REPAINT_RESIZE_WINDOW_MS = 4000;
+/** Idle gap that ends one buffered repaint burst. Holding the bytes until the
+    burst stops keeps the cleared screen (which renders at the top) off screen. */
+const REPAINT_BURST_IDLE_MS = 100;
+/** Grace after a burst that did not contain the anchor text yet. */
+const REPAINT_MATCH_GRACE_MS = 400;
+const REPAINT_MAX_WAIT_MS = 5000;
+const REPAINT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+/** Idle time after a restored repaint before re-attaching at the very bottom. */
+const REPAINT_SETTLE_MS = 800;
 
 /** Cursor-ups in a replay above which the producer is a repaint-style TUI.
     Plain shell output emits essentially none; ink/Claude Code emits one per
@@ -300,11 +349,22 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     let disposed = false;
     let resizeTimer: number | undefined;
     let restoreFrame: number | undefined;
+    let fitAnchorLine: FitAnchorLine | null = null;
     let evictionTimer: number | undefined;
     let noticeTimer: number | undefined;
     let clearGuardFrame: number | undefined;
     let clearGuardUntil = 0;
     let fitGuardUntil = 0;
+    let lastFitAt = 0;
+    let fitRestoreEpoch = 0;
+    let repaintAnchor: ContentAnchor | null = null;
+    let repaintQueue: Array<Uint8Array | (() => void)> = [];
+    let repaintBufferedBytes = 0;
+    let repaintTimer: number | undefined;
+    let repaintDeadline = 0;
+    let repaintFlushing = false;
+    let repaintDetachedHold = false;
+    let repaintSettleTimer: number | undefined;
     let scrollbackClearTail = new Uint8Array(0);
     const clearHiddenFitTimer = () => {
       if (hiddenFitTimerRef.current !== undefined) {
@@ -464,6 +524,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       marker.onDispose(() => {
         if (anchorMarker !== marker) return;
         anchorMarker = null;
+        if (repaintAnchor) return;
         evictionPending = true;
         if (evictionTimer !== undefined) return;
         evictionTimer = window.setTimeout(() => {
@@ -482,6 +543,11 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         return;
       }
       const awayFromBottom = buffer.viewportY + term.rows < buffer.length;
+      if (repaintAnchor) {
+        if (!awayFromBottom) setPill(false);
+        else if (liveOutput) setPill(true);
+        return;
+      }
       if (!awayFromBottom) {
         clearAnchor();
         setPill(false);
@@ -497,20 +563,309 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       }
     };
 
+    function clearRepaintTimer() {
+      if (repaintTimer !== undefined) {
+        window.clearTimeout(repaintTimer);
+        repaintTimer = undefined;
+      }
+    }
+
+    function clearRepaintSettle() {
+      repaintDetachedHold = false;
+      if (repaintSettleTimer !== undefined) {
+        window.clearTimeout(repaintSettleTimer);
+        repaintSettleTimer = undefined;
+      }
+    }
+
+    function scheduleRepaintSettle() {
+      if (!repaintDetachedHold) return;
+      if (repaintSettleTimer !== undefined) window.clearTimeout(repaintSettleTimer);
+      repaintSettleTimer = window.setTimeout(() => {
+        repaintSettleTimer = undefined;
+        if (disposed || !repaintDetachedHold) return;
+        if (repaintAnchor) {
+          scheduleRepaintSettle();
+          return;
+        }
+        repaintDetachedHold = false;
+        const buffer = term.buffer.active;
+        // Returning to the very bottom re-attaches, matching the follow rules.
+        if (buffer.type !== 'alternate' && buffer.viewportY >= buffer.baseY) {
+          scrollToLineNow(term, buffer.baseY, false);
+          syncFollow(false);
+          evaluateStripRef.current();
+        }
+      }, REPAINT_SETTLE_MS);
+    }
+
+    function invalidateFitRestore() {
+      fitRestoreEpoch++;
+      fitAnchorLine = null;
+      if (restoreFrame !== undefined) {
+        cancelAnimationFrame(restoreFrame);
+        restoreFrame = undefined;
+      }
+    }
+
+    function applyRepaintTarget(target: number) {
+      const buffer = term.buffer.active;
+      const clamped = Math.max(0, Math.min(target, buffer.baseY));
+      invalidateFitRestore();
+      // The pre-clear view was detached; stay detached even if the restored
+      // row happens to sit at the bottom of a partially emitted repaint.
+      scrollToLineNow(term, clamped, true);
+      repaintDetachedHold = true;
+      scheduleRepaintSettle();
+      syncFollow(false);
+      evaluateStripRef.current();
+    }
+
+    function positionRepaintNow(anchor: ContentAnchor) {
+      const buffer = term.buffer.active;
+      if (buffer.type === 'alternate') return;
+      const completedRows = buffer.baseY + buffer.cursorY;
+      const matched = findContentAnchorTarget(buffer, completedRows, anchor);
+      const target = matched !== null ? matched : fallbackContentAnchorTarget(buffer, anchor);
+      applyRepaintTarget(target);
+    }
+
+    function finalizeRepaint() {
+      clearRepaintTimer();
+      repaintFlushing = false;
+      const anchor = repaintAnchor;
+      repaintAnchor = null;
+      if (!anchor || disposed) return;
+      const buffer = term.buffer.active;
+      if (buffer.type === 'alternate') {
+        syncFollow(false);
+        evaluateStripRef.current();
+        return;
+      }
+      const completedRows = buffer.baseY + buffer.cursorY;
+      const matched = findContentAnchorTarget(buffer, completedRows, anchor);
+      const target = matched !== null ? matched : fallbackContentAnchorTarget(buffer, anchor);
+      applyRepaintTarget(target);
+    }
+
+    function scheduleRepaintFlush(delay: number) {
+      if (!repaintAnchor || repaintFlushing) return;
+      clearRepaintTimer();
+      const remaining = Math.max(0, repaintDeadline - performance.now());
+      repaintTimer = window.setTimeout(() => {
+        repaintTimer = undefined;
+        if (disposed || !repaintAnchor || repaintFlushing) return;
+        if (repaintQueue.length > 0) {
+          writeRepaintQueue(true);
+          return;
+        }
+        // Grace expired with no further bytes: finish with what we have.
+        finalizeRepaint();
+      }, Math.min(delay, remaining));
+    }
+
+    function writeRepaintQueue(restore: boolean, after?: () => void): boolean {
+      clearRepaintTimer();
+      const items = repaintQueue;
+      repaintQueue = [];
+      repaintBufferedBytes = 0;
+      if (items.length === 0) {
+        if (after) after();
+        return false;
+      }
+      if (restore) {
+        repaintFlushing = true;
+        invalidateFitRestore();
+      }
+
+      type Segment = { chunks: Uint8Array[]; fences: Array<() => void> };
+      const segments: Segment[] = [];
+      let current: Segment = { chunks: [], fences: [] };
+      for (const item of items) {
+        if (typeof item === 'function') {
+          current.fences.push(item);
+        } else {
+          if (current.fences.length > 0) {
+            segments.push(current);
+            current = { chunks: [], fences: [] };
+          }
+          if (item.byteLength > 0) current.chunks.push(item);
+        }
+      }
+      if (current.chunks.length > 0 || current.fences.length > 0) segments.push(current);
+
+      let index = 0;
+      const finish = () => {
+        if (restore) {
+          repaintFlushing = false;
+          if (disposed || !repaintAnchor) {
+            if (after) after();
+            return;
+          }
+          const anchor = repaintAnchor;
+          if (repaintQueue.length > 0) {
+            // More bytes arrived while this write parsed; keep the view on
+            // the anchor now, then flush the remainder on the next idle gap.
+            positionRepaintNow(anchor);
+            scheduleRepaintFlush(REPAINT_BURST_IDLE_MS);
+            if (after) after();
+            return;
+          }
+          const buffer = term.buffer.active;
+          if (buffer.type === 'alternate') {
+            repaintAnchor = null;
+            clearRepaintTimer();
+            syncFollow(false);
+            evaluateStripRef.current();
+            if (after) after();
+            return;
+          }
+          let hasContent = buffer.baseY > 0;
+          if (!hasContent) {
+            for (let y = 0; y < term.rows; y++) {
+              if ((buffer.getLine(y)?.translateToString(true).trim() ?? '') !== '') {
+                hasContent = true;
+                break;
+              }
+            }
+          }
+          if (!hasContent && performance.now() < repaintDeadline) {
+            scheduleRepaintFlush(REPAINT_MATCH_GRACE_MS);
+            if (after) after();
+            return;
+          }
+          const completedRows = buffer.baseY + buffer.cursorY;
+          const matched = findContentAnchorTarget(buffer, completedRows, anchor);
+          if (matched === null && performance.now() < repaintDeadline) {
+            // The burst may have paused before the anchor content arrived;
+            // keep the anchor alive for one grace window in case it resumes.
+            applyRepaintTarget(fallbackContentAnchorTarget(buffer, anchor));
+            scheduleRepaintFlush(REPAINT_MATCH_GRACE_MS);
+            if (after) after();
+            return;
+          }
+          const target = matched !== null ? matched : fallbackContentAnchorTarget(buffer, anchor);
+          repaintAnchor = null;
+          repaintFlushing = false;
+          clearRepaintTimer();
+          applyRepaintTarget(target);
+          if (after) after();
+          return;
+        }
+        if (!disposed) {
+          flushEviction();
+          syncFollow(false);
+          evaluateStripRef.current();
+          if (repaintDetachedHold) scheduleRepaintSettle();
+        }
+        if (after) after();
+      };
+      const writeNext = () => {
+        if (index >= segments.length) {
+          finish();
+          return;
+        }
+        const segment = segments[index]!;
+        index++;
+        for (const chunk of segment.chunks) feedStrip(chunk);
+        if (segment.chunks.length === 0) {
+          if (!disposed) {
+            for (const fence of segment.fences) fence();
+          }
+          writeNext();
+          return;
+        }
+        let total = 0;
+        for (const chunk of segment.chunks) total += chunk.byteLength;
+        const data = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of segment.chunks) {
+          data.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        term.write(data, () => {
+          if (disposed) return;
+          for (const fence of segment.fences) fence();
+          writeNext();
+        });
+      };
+      writeNext();
+      return true;
+    }
+
+    function queueRepaintChunk(chunk: Uint8Array, done?: () => void) {
+      if (chunk.byteLength > 0) {
+        repaintQueue.push(chunk);
+        repaintBufferedBytes += chunk.byteLength;
+        syncFollow(true);
+      }
+      if (done) repaintQueue.push(done);
+      if (chunk.byteLength > 0) {
+        if (repaintBufferedBytes >= REPAINT_MAX_BUFFER_BYTES) {
+          writeRepaintQueue(true);
+        } else {
+          scheduleRepaintFlush(REPAINT_BURST_IDLE_MS);
+        }
+      } else if (repaintQueue.length > 0) {
+        scheduleRepaintFlush(REPAINT_BURST_IDLE_MS);
+      }
+    }
+
+    function startRepaintRestore(anchor: ContentAnchor) {
+      invalidateFitRestore();
+      clearRepaintSettle();
+      clearRepaintTimer();
+      repaintQueue = [];
+      repaintBufferedBytes = 0;
+      repaintFlushing = false;
+      repaintAnchor = anchor;
+      repaintDeadline = performance.now() + REPAINT_MAX_WAIT_MS;
+      clearAnchor();
+      evictionPending = false;
+      if (evictionTimer !== undefined) {
+        window.clearTimeout(evictionTimer);
+        evictionTimer = undefined;
+      }
+    }
+
+    function cancelRepaintSession(flush: boolean, after?: () => void): boolean {
+      clearRepaintTimer();
+      repaintFlushing = false;
+      repaintAnchor = null;
+      if (!flush) {
+        repaintQueue = [];
+        repaintBufferedBytes = 0;
+        if (after) after();
+        return false;
+      }
+      return writeRepaintQueue(false, after);
+    }
+
     const jumpToBottom = () => {
       if (disposed) return;
       if (term.buffer.active.type === 'alternate') return;
       evictionPending = false;
-      clearAnchor();
-      setPill(false);
-      scrollToBottomNow(term);
-      syncFollow(false);
-      evaluateStripRef.current();
+      clearRepaintSettle();
+      const finish = () => {
+        if (disposed) return;
+        if (term.buffer.active.type === 'alternate') return;
+        evictionPending = false;
+        clearAnchor();
+        setPill(false);
+        scrollToBottomNow(term);
+        syncFollow(false);
+        evaluateStripRef.current();
+      };
+      cancelRepaintSession(true, finish);
     };
     jumpToBottomRef.current = jumpToBottom;
 
     function flushEviction() {
       if (disposed || !evictionPending) return;
+      if (repaintAnchor) {
+        evictionPending = false;
+        return;
+      }
       evictionPending = false;
       const buffer = term.buffer.active;
       if (buffer.type === 'alternate') return;
@@ -583,6 +938,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       if (vp) vp._ignoreNextScrollEvent = false;
     };
     const onViewportScroll = () => {
+      if (repaintAnchor) return;
       const buffer = term.buffer.active;
       if (buffer.type !== 'alternate' && viewport) {
         if (performance.now() < clearGuardUntil) {
@@ -614,17 +970,23 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     const onUserScrollWheel = () => {
       cancelClearGuard();
       clearViewportIgnoreFlag();
+      cancelRepaintSession(true);
+      clearRepaintSettle();
     };
     const onUserScrollPointer = (event: Event) => {
       // A press on the viewport itself (its scrollbar / track) starts a drag.
       if (event.target === viewport) {
         clearViewportIgnoreFlag();
+        cancelRepaintSession(true);
+        clearRepaintSettle();
       }
     };
     const onUserScrollKeyDown = (event: KeyboardEvent) => {
       if (GUARD_CANCEL_KEYS.has(event.key)) {
         cancelClearGuard();
         clearViewportIgnoreFlag();
+        cancelRepaintSession(true);
+        clearRepaintSettle();
       }
     };
     container.addEventListener('wheel', onUserScrollWheel, { capture: true, passive: true });
@@ -637,16 +999,53 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // leave the shell wrapping lines for a size nobody can see.
       if (container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) return;
       const buffer = term.buffer.active;
-      const wasAtBottom = buffer.viewportY >= buffer.baseY;
+      const isAltScreen = buffer.type === 'alternate';
+      const wasAtBottom = isAltScreen || buffer.viewportY >= buffer.baseY;
       const prevCols = term.cols;
       const prevRows = term.rows;
+      const restoreEpoch = ++fitRestoreEpoch;
+
+      if (restoreFrame !== undefined) {
+        cancelAnimationFrame(restoreFrame);
+        restoreFrame = undefined;
+      }
+      fitAnchorLine = null;
+      if (!isAltScreen && !wasAtBottom) {
+        // xterm's resize reflow moves lines: adding rows steals lines from
+        // the scrollback above the viewport, shrinking rows and wider columns
+        // shift line indexes, and narrowing columns insert wrapped rows and
+        // trim old rows from the top. Track the top visible logical line by
+        // its actual BufferLine object, which xterm reuses in place across
+        // reflow (markers can be mis-shifted or disposed when the shrinking
+        // reflow trims wrapped rows). Start at the first row of the wrapped
+        // logical line so its object survives both reflow directions.
+        let top = buffer.viewportY;
+        while (top > 0 && buffer.getLine(top)?.isWrapped) top--;
+        // Drop the follow anchor before the reflow so a resize-triggered trim
+        // cannot schedule the eviction jump; syncFollow re-anchors below.
+        clearAnchor();
+        const internalLines = getInternalLines(term);
+        if (internalLines) {
+          const line = internalLines.get(top);
+          if (line !== undefined) fitAnchorLine = { lines: internalLines, line };
+        }
+      } else {
+        clearAnchor();
+      }
       try {
         fitAddon.fit();
       } catch (err) {
         console.debug('fit failed', err);
+        fitAnchorLine = null;
+        syncFollow(false);
         return;
       }
-      if (term.cols === prevCols && term.rows === prevRows) return;
+      if (term.cols === prevCols && term.rows === prevRows) {
+        fitAnchorLine = null;
+        syncFollow(false);
+        return;
+      }
+      lastFitAt = performance.now();
 
       // A reflow during streaming can silently knock the viewport off the
       // bottom. `term.resize` reflows the buffer and resizes the scroll area
@@ -663,29 +1062,37 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // that was following the tail when the window, a splitter or the font
       // size changed comes back at the top.
       //
-      // Re-assert the position the viewport had (or was following) across the
-      // next two frames, after the stale event and xterm's own refresh have
-      // run: at the bottom, snap back if the buffer split from the tail;
-      // scrolled up, undo any shift from the post-reflow position.
-      const landing = term.buffer.active.viewportY;
+      // Re-assert the position the viewport had (or was following) immediately
+      // and across the next two frames, after the stale event and xterm's own
+      // refresh have run: at the bottom, snap back to the tail if the buffer
+      // split from it; scrolled up, follow the anchored line's new index.
       if (!wasAtBottom) fitGuardUntil = performance.now() + 100;
       const restore = () => {
-        if (disposed) return;
+        if (disposed || restoreEpoch !== fitRestoreEpoch || repaintFlushing) return;
         const b = term.buffer.active;
         if (wasAtBottom) {
-          if (b.viewportY < b.baseY) term.scrollToBottom();
-        } else if (b.viewportY !== landing) {
-          term.scrollToLine(landing);
+          if (b.viewportY < b.baseY) scrollToBottomNow(term);
+        } else if (fitAnchorLine && b.type !== 'alternate') {
+          const found = findFitAnchorLine(fitAnchorLine);
+          // A missing anchor was trimmed out of the scrollback by the resize;
+          // the closest surviving content is the new top.
+          const target = found < 0 ? 0 : Math.max(0, Math.min(found, b.baseY));
+          if (b.viewportY !== target) scrollLinesNow(term, target - b.viewportY);
         }
         // A reflow can shift lines under the anchor marker without a scroll;
         // re-derive the follow state (cheap and idempotent).
         syncFollow(false);
       };
-      if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
+      restore();
       restoreFrame = requestAnimationFrame(() => {
         restore();
-        if (disposed) return;
-        restoreFrame = requestAnimationFrame(restore);
+        if (disposed || restoreEpoch !== fitRestoreEpoch) return;
+        restoreFrame = requestAnimationFrame(() => {
+          restore();
+          if (restoreEpoch !== fitRestoreEpoch) return;
+          restoreFrame = undefined;
+          fitAnchorLine = null;
+        });
       });
     };
     fitRef.current = fit;
@@ -738,10 +1145,25 @@ const TerminalImpl: React.FC<TerminalProps> = ({
           // strip visibility piggyback on the same ordering guarantee: buffer
           // transitions (alt-screen entry/exit, scrollback trims) are settled.
           const clearsScrollback = scanForScrollbackClear(chunk);
+          if (repaintAnchor) {
+            queueRepaintChunk(chunk, done);
+            return;
+          }
           if (clearsScrollback) {
             const before = term.buffer.active;
-            if (before.type !== 'alternate' && before.viewportY + term.rows >= before.length) {
-              holdFollowingThroughClear();
+            if (before.type !== 'alternate') {
+              if (before.viewportY + term.rows < before.length) {
+                if (performance.now() - lastFitAt <= REPAINT_RESIZE_WINDOW_MS) {
+                  const anchor = captureContentAnchor(before, before.viewportY, term.rows);
+                  if (anchor) {
+                    startRepaintRestore(anchor);
+                    queueRepaintChunk(chunk, done);
+                    return;
+                  }
+                }
+              } else {
+                holdFollowingThroughClear();
+              }
             }
           }
           term.write(chunk, () => {
@@ -749,6 +1171,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
             flushEviction();
             syncFollow(chunk.byteLength > 0);
             evaluateStripRef.current();
+            if (repaintDetachedHold) scheduleRepaintSettle();
           });
           feedStrip(chunk);
           return;
@@ -776,6 +1199,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       if (evictionTimer !== undefined) window.clearTimeout(evictionTimer);
       if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
       cancelClearGuard();
+      cancelRepaintSession(false);
+      clearRepaintSettle();
       evictionPending = false;
       clearAnchor();
       if (jumpToBottomRef.current === jumpToBottom) jumpToBottomRef.current = null;

@@ -57,3 +57,29 @@ export function scrollLinesNow(term: XTerm, amount: number): void {
   markProgrammatic(term);
   if (!scrollBuffer(term, amount)) term.scrollLines(amount);
 }
+
+/**
+ * Park the viewport on an absolute buffer row, immediately.
+ *
+ * Restoring a detached position after a repaint needs isUserScrolling set
+ * explicitly: scrolling down towards (but not reaching) the tail leaves it
+ * false, and the next streamed line then snaps the viewport back to bottom.
+ */
+export function scrollToLineNow(
+  term: XTerm,
+  line: number,
+  detached = false
+): void {
+  markProgrammatic(term);
+  const buffer = term.buffer.active;
+  const target = Math.max(0, Math.min(line, buffer.baseY));
+  const core = (
+    term as unknown as {
+      _core?: { _bufferService?: { isUserScrolling?: boolean } };
+    }
+  )._core;
+  if (core?._bufferService) {
+    core._bufferService.isUserScrolling = detached || target < buffer.baseY;
+  }
+  if (!scrollBuffer(term, target - buffer.viewportY)) term.scrollToLine(target);
+}

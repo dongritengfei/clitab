@@ -868,7 +868,17 @@ const TerminalImpl: React.FC<TerminalProps> = ({
           type="button"
           className="new-output-pill"
           style={{ bottom: (stripVisible ? stripHeight : 0) + 16 }}
-          onClick={onPillClick}
+          // WKWebView's tap-to-click synthesis intermittently drops the
+          // synthesized click; mousedown always arrives.
+          onMouseDown={(event) => {
+            if (event.button === 0) {
+              event.preventDefault();
+              onPillClick();
+            }
+          }}
+          onClick={(event) => {
+            if (event.detail === 0) onPillClick();
+          }}
         >
           New output <span aria-hidden="true">↓</span>
         </button>

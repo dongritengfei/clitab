@@ -48,7 +48,15 @@ const TimelineRow = React.memo(function TimelineRow({ ev, stale, onNavigate }: T
         historical ? ' historical' : ''
       }`}
       disabled={stale}
-      onClick={() => onNavigate(ev.id)}
+      // WKWebView's tap-to-click synthesis intermittently drops the
+      // synthesized click; mousedown always arrives. Keyboard activation
+      // (detail 0) still arrives as a click.
+      onMouseDown={(event) => {
+        if (event.button === 0) onNavigate(ev.id);
+      }}
+      onClick={(event) => {
+        if (event.detail === 0) onNavigate(ev.id);
+      }}
       title={
         historical
           ? "Jump to this prompt in the resumed terminal (from the session's transcript)"

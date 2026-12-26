@@ -4,6 +4,7 @@ import { SerializeAddon } from '@xterm/addon-serialize';
 import {
   attachImeRecovery,
   attachKeyEncoding,
+  attachTerminalPaste,
   attachTrackpadFilter,
   TERM_FONT_FAMILY,
   TERM_THEME,
@@ -47,6 +48,8 @@ interface InputStripProps {
   onPinnedChange: (pinned: boolean) => void;
   /** Rendered strip height in px, for overlays positioned above it. */
   onHeightChange?: (height: number) => void;
+  /** Paste failures surface through the terminal's error banner. */
+  onError?: (message: string) => void;
 }
 
 /* Automatic height: the strip shows the live input region — the contiguous
@@ -170,6 +173,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
   onReady,
   onPinnedChange,
   onHeightChange,
+  onError,
 }) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
@@ -179,8 +183,8 @@ export const InputStrip: React.FC<InputStripProps> = ({
   const snapshotLanded = useRef(false);
   // This component mounts once per strip appearance; props are read through a
   // ref so the creation effect never re-runs (same pattern as Terminal.tsx).
-  const props = useRef({ fontSize, send, onReady, onPinnedChange, onHeightChange });
-  props.current = { fontSize, send, onReady, onPinnedChange, onHeightChange };
+  const props = useRef({ fontSize, send, onReady, onPinnedChange, onHeightChange, onError });
+  props.current = { fontSize, send, onReady, onPinnedChange, onHeightChange, onError };
 
   // Rendered height in px: content rows quantized to the row grid (see the
   // lifecycle effect's autoSize). 0 until the first measurement right after
@@ -379,6 +383,9 @@ export const InputStrip: React.FC<InputStripProps> = ({
       });
       detachers.push(attachImeRecovery(inner, sendBytes));
       detachers.push(attachTrackpadFilter(host));
+      detachers.push(
+        attachTerminalPaste(inner, mirror, (message) => props.current.onError?.(message))
+      );
       // Size to the snapshot now; the trailing scan covers the flushed
       // chunks, which are still being parsed.
       autoSize();

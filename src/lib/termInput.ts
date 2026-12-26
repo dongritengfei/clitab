@@ -4,6 +4,7 @@
  * Each patch exists because WKWebView and/or xterm.js drops or mangles a
  * specific class of inputs; the measured rationale travels with the code.
  */
+import { invoke } from '@tauri-apps/api/core';
 import type { Terminal as XTerm, ITheme } from '@xterm/xterm';
 
 /** Deliver raw bytes to the tab's PTY (the `pty_input` path). */
@@ -243,4 +244,95 @@ export function attachTrackpadFilter(container: HTMLElement): () => void {
     window.removeEventListener('mousemove', onMouseMove, true);
     window.removeEventListener('mouseup', onMouseUp, true);
   };
+}
+
+/**
+ * Route every terminal paste through the native pasteboard first. The
+ * clipboard may hold files (Finder) or an image (screenshot, browser copy
+ * image) with no plain-text form at all: xterm's own paste listener would
+ * either drop it or insert only the filename text. The Rust command resolves
+ * the product rules (files > text > image), saves pathless images to a cache
+ * directory, and returns the exact payload: shell-escaped absolute paths
+ * joined by spaces with a trailing space, or untouched text. Plain text goes
+ * through `term.paste` (xterm's usual line-ending and bracketed-paste
+ * handling). Paths are sent as literal input instead: agent CLIs intercept
+ * bracketed pastes that look like existing paths and rewrite them into their
+ * own syntax (Qoder CLI prefixes `@` and turns image paths into
+ * `[Image #N]`), while typed input arrives as the literal path.
+ *
+ * The paste event only reaches the DOM when the native Edit ▸ Paste item is
+ * enabled (it validates against the clipboard's text). With an image-only
+ * clipboard the menu item can be disabled and the key equivalent falls
+ * through to the webview as a plain keydown, so Cmd+V is also claimed here;
+ * key equivalents consumed by the menu never produce a DOM keydown, so the
+ * two paths cannot both fire for one press.
+ */
+interface ClipboardPaste {
+  kind: 'text' | 'paths';
+  text: string;
+}
+
+export function attachTerminalPaste(
+  container: HTMLElement,
+  term: XTerm,
+  onError?: (message: string) => void
+): () => void {
+  let disposed = false;
+  let inFlight = false;
+
+  const pasteFromClipboard = () => {
+    if (inFlight) return;
+    inFlight = true;
+    invoke<ClipboardPaste>('clipboard_paste')
+      .then((payload) => {
+        if (disposed || payload.text.length === 0) return;
+        if (payload.kind === 'paths') term.input(payload.text);
+        else term.paste(payload.text);
+      })
+      .catch((err) => {
+        if (disposed) return;
+        onError?.(describeError(err));
+      })
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+
+  const onPaste = (event: ClipboardEvent) => {
+    // Capture phase: run before xterm's own textarea / element listeners and
+    // keep the event from reaching them, so paste goes through the backend
+    // exactly once.
+    event.preventDefault();
+    event.stopPropagation();
+    pasteFromClipboard();
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (
+      event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !event.repeat &&
+      event.key.toLowerCase() === 'v'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      pasteFromClipboard();
+    }
+  };
+
+  container.addEventListener('paste', onPaste, true);
+  container.addEventListener('keydown', onKeyDown, true);
+  return () => {
+    disposed = true;
+    container.removeEventListener('paste', onPaste, true);
+    container.removeEventListener('keydown', onKeyDown, true);
+  };
+}
+
+function describeError(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message;
+  return String(err);
 }

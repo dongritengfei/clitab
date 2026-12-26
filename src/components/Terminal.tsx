@@ -9,6 +9,7 @@ import { createTerminalLinkProvider } from '../lib/termLinks';
 import {
   attachImeRecovery,
   attachKeyEncoding,
+  attachTerminalPaste,
   attachTrackpadFilter,
   TERM_FONT_FAMILY,
   TERM_THEME,
@@ -43,6 +44,9 @@ interface TerminalProps {
   detach: (tabId: string) => void;
   onInput: (tabId: string, data: Uint8Array) => void;
   onResize: (tabId: string, rows: number, cols: number) => void;
+  /** Surface a paste failure in the app's error banner (backend errors are
+   * already user-facing strings). */
+  onError: (message: string) => void;
 }
 
 /** Below this the container is hidden (or mid-animation) and cannot be measured. */
@@ -180,6 +184,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
   detach,
   onInput,
   onResize,
+  onError,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   // Refit + scroll-intent guard (defined inside the creation effect below; the
@@ -190,8 +195,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
   // The terminal is created once per tab, so the callbacks it calls must not be
   // baked into the effect's dependency list (that would tear down the PTY view
   // on every parent render).
-  const callbacks = useRef({ attach, detach, onInput, onResize });
-  callbacks.current = { attach, detach, onInput, onResize };
+  const callbacks = useRef({ attach, detach, onInput, onResize, onError });
+  callbacks.current = { attach, detach, onInput, onResize, onError };
   // Same for the font size: the creation effect reads the current value
   // through a ref; live changes go through the dedicated effect below.
   const fontSizeRef = useRef(fontSize);
@@ -547,6 +552,9 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     });
     const detachTrackpad = attachTrackpadFilter(container);
     const detachSmartCopy = attachSmartCopy(container, term, () => tuiSessionRef.current);
+    const detachPaste = attachTerminalPaste(container, term, (message) => {
+      if (!disposed) callbacks.current.onError(message);
+    });
 
     term.onResize(({ cols, rows }) => {
       if (cols < 1 || rows < 1) return;
@@ -781,6 +789,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       detachTrackpad();
       detachIme();
       detachSmartCopy();
+      detachPaste();
       callbacks.current.detach(tabId);
       linkProvider.dispose();
       if (fitRef.current === fit) fitRef.current = null;
@@ -896,6 +905,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
           onReady={onStripReady}
           onPinnedChange={onStripPinnedChange}
           onHeightChange={setStripHeight}
+          onError={onError}
         />
       )}
     </div>

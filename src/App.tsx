@@ -55,6 +55,7 @@ function App() {
     activeTabId,
     error,
     dismissError,
+    reportError,
     createTab,
     closeTab,
     switchTab,
@@ -278,6 +279,7 @@ function App() {
                 detach={detachTab}
                 onInput={writeInput}
                 onResize={resizePty}
+                onError={reportError}
               />
             </div>
           ))

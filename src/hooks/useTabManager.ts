@@ -108,6 +108,8 @@ export interface TabManagerState {
   activeTabId: string | null;
   error: string | null;
   dismissError: () => void;
+  /** Show a user-facing error in the app banner (e.g. a failed paste). */
+  reportError: (message: string) => void;
   createTab: () => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
   closeActiveTab: () => Promise<void>;
@@ -704,6 +706,7 @@ export function useTabManager(): TabManagerState {
   }, []);
 
   const dismissError = useCallback(() => setError(null), []);
+  const reportError = useCallback((message: string) => setError(message), []);
 
   // The event listeners below are registered once for the lifetime of the app,
   // so they call through a ref that always points at the freshest closures.
@@ -1065,6 +1068,7 @@ export function useTabManager(): TabManagerState {
     activeTabId: safeActiveTabId,
     error,
     dismissError,
+    reportError,
     createTab,
     closeTab,
     closeActiveTab,

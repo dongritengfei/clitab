@@ -3,6 +3,7 @@ mod history;
 mod last_cwd;
 mod menu;
 mod osc;
+mod paste;
 mod pty;
 mod restore;
 mod services;
@@ -334,6 +335,9 @@ pub fn run() {
         })
         .setup(|app| {
             fill_work_area(app);
+            if let Ok(dir) = paste::image_dir(app.handle()) {
+                paste::cleanup_stale(&dir, std::time::SystemTime::now());
+            }
             let tab_manager = Arc::new(TabManager::new(app.handle().clone()));
             app.manage(AppState {
                 tab_manager: tab_manager.clone(),
@@ -423,7 +427,8 @@ pub fn run() {
             resume_tab,
             session_history,
             set_input_strip_checked,
-            open_terminal_link
+            open_terminal_link,
+            paste::clipboard_paste
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

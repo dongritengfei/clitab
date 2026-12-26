@@ -34,10 +34,20 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
   flags such as `--yolo` are replayed too. Restored sessions show their
   earlier prompts as **History** rows in the timeline; clicking one jumps to
   that prompt in the resumed terminal.
+- **Read history while agents run** — scroll away from the bottom and the
+  view stays where you stopped while output keeps streaming below; a
+  `New output ↓` pill appears when new output arrives — click it, or scroll
+  back to the bottom, to follow live output again. Submitting a prompt or
+  interrupting jumps back to the tail automatically.
 - **Pinned input strip** — scroll up to read and the terminal's bottom rows
   stay on screen as a live, typeable mirror: answer long agent questions
   without losing your place. `⌘⇧B` moves the caret in and out; Tab
   completion, multi-line input (`Shift+Enter`) and IME work as usual.
+- **Paste files and images as paths** — `⌘V` in the terminal turns
+  Finder-copied files and folders into shell-escaped absolute paths, and
+  saves clipboard images (screenshots, copied web images) as PNGs in the app
+  cache before pasting their absolute paths. Multiple items paste as one
+  space-separated line; plain text is pasted unchanged.
 - **Open from Finder** — Services → "New clitab Tab Here".
 - **Resizable layout and font zoom** — drag the dividers between the three
   columns (double-click to reset); `⌘=` / `⌘-` / `⌘0` zoom the terminal text.

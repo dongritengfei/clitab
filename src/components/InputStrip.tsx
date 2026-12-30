@@ -90,6 +90,16 @@ const textEncoder = new TextEncoder();
     ~23 rows on a 40-row grid, and every block is blank-delimited above and
     below, so the scan finds the true extent — the cap is only a fuse. */
 const MAX_CONTENT_ROWS = 30;
+/** DEC synchronized-output framing (ink-style TUIs bracket each repaint with
+    ESC[?2026h … ESC[?2026l). PTY reads split a frame across chunks; writing
+    or scanning half a frame makes the mirrored input box jump/blink, so the
+    mirror buffers a frame and parses it in one piece. The timeout/size caps
+    are only a fuse for producers that open a frame and never close it. */
+const SYNC_OUTPUT_PREFIX = [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36]; // ESC[?2026
+const SYNC_OUTPUT_OPEN = 0x68; // 'h'
+const SYNC_OUTPUT_CLOSE = 0x6c; // 'l'
+const SYNC_FRAME_TIMEOUT_MS = 200;
+const SYNC_FRAME_MAX_BYTES = 256 * 1024;
 
 /** The strip's height in grid rows plus the mirror's downward shift inside
  * the clipped host (0 = rows sit exactly over the primary's). */
@@ -207,6 +217,13 @@ export const InputStrip: React.FC<InputStripProps> = ({
     let scanTimer: number | undefined;
     let lastScanAt = -Infinity;
     let lastReportedHeight = -1;
+    // Synchronized-output frame state: syncOpen while bytes after an opening
+    // marker are held; syncTail keeps a marker split across chunks matchable.
+    let syncOpen = false;
+    let syncTail = new Uint8Array(0);
+    let syncFrame: Uint8Array[] = [];
+    let syncFrameBytes = 0;
+    let syncFrameTimer: number | undefined;
     const detachers: (() => void)[] = [];
     snapshotLanded.current = false;
     pending.current = [];
@@ -275,6 +292,104 @@ export const InputStrip: React.FC<InputStripProps> = ({
       }, wait);
     };
 
+    const clearSyncFrameTimer = () => {
+      if (syncFrameTimer !== undefined) {
+        window.clearTimeout(syncFrameTimer);
+        syncFrameTimer = undefined;
+      }
+    };
+    const writeMirrorAtomic = (data: Uint8Array) => {
+      if (data.byteLength === 0) return;
+      mirror.write(data);
+      scheduleScan();
+    };
+    const flushSyncFrame = () => {
+      clearSyncFrameTimer();
+      if (syncFrame.length === 0) return;
+      const chunks = syncFrame;
+      syncFrame = [];
+      syncFrameBytes = 0;
+      let total = 0;
+      for (const part of chunks) total += part.byteLength;
+      const data = new Uint8Array(total);
+      let offset = 0;
+      for (const part of chunks) {
+        data.set(part, offset);
+        offset += part.byteLength;
+      }
+      writeMirrorAtomic(data);
+    };
+    const flushStalledSyncFrame = () => {
+      syncFrameTimer = undefined;
+      if (syncFrame.length === 0) return;
+      // The closing marker never arrived (or the frame is oversized): treat
+      // the held bytes as complete and stop blocking later chunks on it.
+      syncOpen = false;
+      flushSyncFrame();
+    };
+    const appendToSyncFrame = (part: Uint8Array) => {
+      if (part.byteLength === 0) return;
+      syncFrame.push(part);
+      syncFrameBytes += part.byteLength;
+      if (syncFrameBytes >= SYNC_FRAME_MAX_BYTES) {
+        syncOpen = false;
+        flushSyncFrame();
+      } else if (syncFrameTimer === undefined) {
+        syncFrameTimer = window.setTimeout(flushStalledSyncFrame, SYNC_FRAME_TIMEOUT_MS);
+      }
+    };
+    // Every live byte enters the mirror here. A synchronized frame is held
+    // from its opening marker to its closing one and flushed as one write, so
+    // the mirror only ever parses — and is scanned — on whole frames, never a
+    // half-applied repaint. Each frame flushes as soon as its closing marker's
+    // last byte arrives, even when one chunk carries several frames.
+    const writeToMirror = (chunk: Uint8Array) => {
+      if (chunk.byteLength === 0) return;
+      const tailLen = syncTail.length;
+      const total = new Uint8Array(tailLen + chunk.length);
+      total.set(syncTail);
+      total.set(chunk, tailLen);
+      let pos = 0;
+      for (let i = 0; i + 8 <= total.length; i++) {
+        if (total[i] !== 0x1b || total[i + 1] !== 0x5b || total[i + 2] !== 0x3f) continue;
+        let match = true;
+        for (let j = 3; j < 7; j++) {
+          if (total[i + j] !== SYNC_OUTPUT_PREFIX[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (!match) continue;
+        const final = total[i + 7];
+        i += 7;
+        if (final !== SYNC_OUTPUT_OPEN && final !== SYNC_OUTPUT_CLOSE) continue;
+        const endInChunk = i - tailLen;
+        if (endInChunk < 0) continue;
+        if (final === SYNC_OUTPUT_OPEN) {
+          if (syncOpen) {
+            appendToSyncFrame(chunk.subarray(pos, endInChunk + 1));
+          } else {
+            writeMirrorAtomic(chunk.subarray(pos, endInChunk + 1));
+            syncOpen = true;
+          }
+        } else if (syncOpen) {
+          appendToSyncFrame(chunk.subarray(pos, endInChunk + 1));
+          syncOpen = false;
+          flushSyncFrame();
+        } else {
+          writeMirrorAtomic(chunk.subarray(pos, endInChunk + 1));
+        }
+        pos = endInChunk + 1;
+      }
+      const rest = chunk.subarray(pos);
+      if (rest.byteLength > 0) {
+        if (syncOpen) appendToSyncFrame(rest);
+        else writeMirrorAtomic(rest);
+      }
+      const keep = Math.min(7, total.length);
+      syncTail = total.slice(total.length - keep);
+    };
+
     const serialize = new SerializeAddon();
     primary.loadAddon(serialize);
 
@@ -321,12 +436,8 @@ export const InputStrip: React.FC<InputStripProps> = ({
     props.current.onReady({
       feed(chunk) {
         if (disposed) return;
-        if (snapshotLanded.current) {
-          mirror.write(chunk);
-          scheduleScan();
-        } else {
-          pending.current.push(chunk);
-        }
+        if (snapshotLanded.current) writeToMirror(chunk);
+        else pending.current.push(chunk);
       },
       focus() {
         if (disposed) return;
@@ -360,9 +471,10 @@ export const InputStrip: React.FC<InputStripProps> = ({
       if (disposed) return;
       const snapshot = serialize.serialize({ scrollback: 0, excludeAltBuffer: true });
       mirror.write(snapshot);
-      for (const chunk of pending.current) mirror.write(chunk);
+      const queued = pending.current;
       pending.current = [];
       snapshotLanded.current = true;
+      for (const chunk of queued) writeToMirror(chunk);
 
       mirror.open(inner);
       opened = true;
@@ -393,6 +505,10 @@ export const InputStrip: React.FC<InputStripProps> = ({
     return () => {
       disposed = true;
       window.clearTimeout(scanTimer);
+      clearSyncFrameTimer();
+      syncFrame = [];
+      syncFrameBytes = 0;
+      syncTail = new Uint8Array(0);
       snapshotLanded.current = false;
       pending.current = [];
       props.current.onReady(null);

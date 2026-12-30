@@ -8,6 +8,7 @@ mod pty;
 mod restore;
 mod services;
 mod status;
+mod update;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use history::HistoryPrompt;
@@ -342,6 +343,7 @@ pub fn run() {
             app.manage(AppState {
                 tab_manager: tab_manager.clone(),
             });
+            app.manage(update::UpdateState::default());
 
             // A shell that exits on its own (`exit`, a crash, ...) must not
             // leave a dead tab behind.
@@ -428,7 +430,10 @@ pub fn run() {
             session_history,
             set_input_strip_checked,
             open_terminal_link,
-            paste::clipboard_paste
+            paste::clipboard_paste,
+            update::check_for_update,
+            update::download_update,
+            update::open_update_installer
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

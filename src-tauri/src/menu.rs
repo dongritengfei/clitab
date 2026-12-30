@@ -32,6 +32,7 @@ pub const INPUT_STRIP: &str = "input-strip";
 pub const INPUT_STRIP_FOCUS: &str = "input-strip-focus";
 pub const SCROLL_TOP: &str = "scroll-top";
 pub const SCROLL_BOTTOM: &str = "scroll-bottom";
+pub const CHECK_UPDATES: &str = "check-updates";
 
 /// Runtime handle to the "Pinned Input Strip" checkbox. The enabled pref
 /// lives in the renderer (localStorage), so the renderer reports it — at
@@ -64,6 +65,7 @@ fn is_renderer_action(id: &str) -> bool {
             | INPUT_STRIP_FOCUS
             | SCROLL_TOP
             | SCROLL_BOTTOM
+            | CHECK_UPDATES
     ) || (id.starts_with(SELECT_TAB) && id[SELECT_TAB.len()..].starts_with('-'))
 }
 
@@ -78,8 +80,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         // `applicationShouldTerminate:`), leaving no chance to confirm. The
         // custom id arrives in `on_menu_event`, where lib.rs asks first.
         let quit = item(app, QUIT, "Quit clitab", "CmdOrCtrl+Q")?;
+        let check_updates = MenuItemBuilder::with_id(CHECK_UPDATES, "Check for Updates…").build(app)?;
         let app_menu = SubmenuBuilder::new(app, "clitab")
             .about(None)
+            .item(&check_updates)
             .separator()
             .services()
             .hide()
@@ -231,6 +235,7 @@ mod tests {
         assert!(is_renderer_action(INPUT_STRIP_FOCUS));
         assert!(is_renderer_action(SCROLL_TOP));
         assert!(is_renderer_action(SCROLL_BOTTOM));
+        assert!(is_renderer_action(CHECK_UPDATES));
         assert!(is_renderer_action("select-tab-1"));
         assert!(is_renderer_action("select-tab-9"));
     }

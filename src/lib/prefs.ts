@@ -42,3 +42,19 @@ export function saveBool(key: string, value: boolean): void {
     // preferences are best-effort; nothing to recover from
   }
 }
+
+export function loadString(key: string, fallback: string | null = null): string | null {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveString(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // preferences are best-effort; nothing to recover from
+  }
+}

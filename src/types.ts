@@ -135,6 +135,26 @@ export interface FocusTabPayload {
   tab_id: string;
 }
 
+/** Latest-release verdict from `check_for_update`. Mirrors `UpdateInfo` in
+ *  `src-tauri/src/update.rs`. */
+export interface UpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  /** Direct DMG URL for this architecture; null means use `releaseUrl`. */
+  downloadUrl: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+}
+
+/** Progress of an in-flight installer download (`update-download-progress`). */
+export interface UpdateProgressPayload {
+  downloaded: number;
+  total: number | null;
+  done: boolean;
+}
+
 /**
  * Prefix of the error a command returns when the tab it names no longer
  * exists. Mirrors `TAB_GONE` in `src-tauri/src/lib.rs`.

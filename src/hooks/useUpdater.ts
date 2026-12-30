@@ -125,10 +125,15 @@ export function useUpdater(): UpdaterState {
       const wasDownloaded = previousPhase === 'downloaded';
       if (!wasDownloaded) setPhase('checking');
       try {
+        const previousVersion = infoRef.current?.latestVersion;
         const result = await invoke<UpdateInfo>('check_for_update');
+        // Update the ref synchronously: the manual-check dialog below may
+        // call startDownload before React commits this render.
+        infoRef.current = result;
         setInfo(result);
         if (result.available) {
-          if (wasDownloaded && result.latestVersion === infoRef.current?.latestVersion) {
+          // Keep the finished download only while it is still the newest release.
+          if (wasDownloaded && result.latestVersion === previousVersion) {
             setPhase('downloaded');
           } else {
             setPhase('available');

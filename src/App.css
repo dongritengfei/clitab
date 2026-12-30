@@ -729,3 +729,158 @@ body.splitting * {
   font-size: 12px;
   line-height: 1.5;
 }
+
+/* Update pill — top-right prompt when a newer release is available. It sits
+   over the timeline header (the app's top-right corner), above the terminal
+   overlays' z-index, so search/error banners never cover it. */
+.update-pill {
+  position: fixed;
+  top: 8px;
+  right: 12px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid #45475a;
+  border-radius: 999px;
+  background: #313244;
+  color: #cdd6f4;
+  font-size: 12px;
+  line-height: 1;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  animation: update-pill-in 180ms ease-out;
+}
+
+@keyframes update-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.update-pill.update-available {
+  border-color: #89b4fa;
+}
+
+.update-pill.update-error {
+  border-color: #f38ba8;
+}
+
+.update-pill.update-downloading {
+  padding: 6px 10px;
+}
+
+.update-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 999px;
+  background: #89b4fa;
+  color: #11111b;
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.update-action:hover {
+  background: #b4befe;
+}
+
+.update-pill.update-error .update-action {
+  background: #f38ba8;
+}
+
+.update-pill.update-error .update-action:hover {
+  background: #f5a3bb;
+}
+
+.update-action:focus-visible,
+.update-dismiss:focus-visible {
+  outline: 2px solid #cdd6f4;
+  outline-offset: 1px;
+}
+
+.update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #11111b;
+  opacity: 0.85;
+  animation: update-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes update-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-pill,
+  .update-dot {
+    animation: none;
+  }
+}
+
+.update-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 6px;
+  color: #a6adc8;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-progress-track {
+  width: 56px;
+  height: 4px;
+  border-radius: 2px;
+  background: #45475a;
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  display: block;
+  height: 100%;
+  background: #89b4fa;
+  transition: width 0.15s linear;
+}
+
+.update-progress-label {
+  min-width: 30px;
+  text-align: right;
+}
+
+.update-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: #6c7086;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.update-dismiss:hover {
+  background: #45475a;
+  color: #cdd6f4;
+}

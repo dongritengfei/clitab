@@ -3,6 +3,7 @@ import { SearchBar } from './components/SearchBar';
 import { TabList } from './components/TabList';
 import { Terminal } from './components/Terminal';
 import { TimelinePanel } from './components/TimelinePanel';
+import { UpdatePill } from './components/UpdatePill';
 import { useTabManager } from './hooks/useTabManager';
 import { loadNumber, saveNumber } from './lib/prefs';
 import { clamp } from './lib/num';
@@ -290,6 +291,7 @@ function App() {
         isStale={isEventStale}
         onNavigate={navigateEvent}
       />
+      <UpdatePill />
     </div>
   );
 }

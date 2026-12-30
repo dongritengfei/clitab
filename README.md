@@ -59,6 +59,12 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
 - **Clickable links** — `http(s)` URLs open in your browser; absolute and
   `~/` file paths (with optional `:line[:col]`) open in the default app.
   Links stay clickable across soft-wrapped and hard-wrapped rows.
+- **Check for updates** — clitab checks GitHub Releases at launch; when a
+  newer version is available, an update button appears in the top-right
+  corner. One click downloads the matching DMG with a progress indicator and
+  opens the installer (drag clitab into Applications to finish). The app
+  menu's **Check for Updates…** runs the check on demand and reports when
+  you are already up to date.
 - **Terminal search** `⌘F`, scroll to top/bottom `⌘↑` / `⌘↓`,
   desktop-grade shortcuts, 5000-line scrollback.
 

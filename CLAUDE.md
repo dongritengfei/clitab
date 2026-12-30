@@ -15,7 +15,9 @@ npm run dev:log         # same, tee'd to /tmp/clitab-dev.log for bug reports
 npm run typecheck       # tsc --noEmit
 npm run build           # typecheck + vite build
 npm test                # cargo test --lib (Rust only: OSC parser, registry, shell integration, replay ring, menu ids)
-npm run package:macos   # tauri build --bundles app + ad-hoc codesign (scripts/macos-sign.sh)
+npm run package:macos      # tauri build --bundles app (Tauri ad-hoc signs it)
+npm run package:dmg:arm64  # release DMG for Apple Silicon, then sign the .dmg
+npm run package:dmg:x64    # release DMG for Intel, then sign the .dmg
 ```
 
 Run a single Rust test: `cargo test --manifest-path src-tauri/Cargo.toml --lib <test_name>`.
@@ -77,7 +79,7 @@ Mutexes are locked via `pty::lock()`, which recovers from poisoning rather than 
 - **Capabilities**: `src-tauri/capabilities/default.json`'s `windows` list must match `app.windows[].label` in `tauri.conf.json`.
 - **Pasted paths bypass paste semantics** (`paste.rs`, `lib/termInput.ts`): agent CLIs intercept bracketed pastes that look like existing paths and rewrite them into their own syntax (Qoder CLI prefixes `@` and turns image paths into `[Image #N]`), so file/image path payloads are delivered via `term.input` as literal typed input; plain text still uses `term.paste` so multi-line paste cannot submit early.
 - **Resize never flashes back to the top** (`Terminal.tsx`, `lib/termAnchor.ts`, `lib/termScroll.ts`): repaint-style TUIs such as Qoder CLI answer SIGWINCH with `ESC[2J ESC[3J ESC[H` followed by the full transcript at the new width. A scrollback-clearing burst within the resize window captures a content anchor, and the clear+repaint burst is buffered while xterm keeps showing its locally reflowed old buffer; on idle the combined bytes are parsed in one `term.write` and the anchor is restored from its parse callback (`scrollToLineNow` sets detached `isUserScrolling` explicitly) before the next paint. Fenced `done` callbacks stay ordered across buffered chunks; user scrolling cancels the restore and flushes the bytes; bottom-following views stay at the tail.
-- **Signing**: releases are ad-hoc signed, not notarized (see `scripts/macos-sign.sh` header for why and when to switch to a Developer ID).
+- **Signing**: releases are ad-hoc signed, not notarized. `bundle.macOS.signingIdentity: "-"` in `tauri.conf.json` makes Tauri ad-hoc sign `clitab.app` while bundling (hardened runtime on), so the app *inside* a DMG is signed — never re-sign it with a plain `codesign -s -`, that drops the runtime flag. `scripts/macos-sign.sh` (chained by the `package:dmg:*` scripts) signs the `.dmg` files, which the bundler leaves unsigned. A release ships both arches: run `package:dmg:arm64` and `package:dmg:x64`, then upload `src-tauri/target/<triple>/release/bundle/dmg/clitab_<ver>_{aarch64,x64}.dmg` — the in-app updater matches assets by `_{arch}.` in the name. See the script header for when to switch to a Developer ID.
 
 ## Docs
 

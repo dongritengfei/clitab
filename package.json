@@ -12,7 +12,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "sign:macos": "sh scripts/macos-sign.sh",
-    "package:macos": "tauri build --bundles app && npm run sign:macos"
+    "package:macos": "tauri build --bundles app",
+    "package:dmg:arm64": "tauri build --target aarch64-apple-darwin --bundles dmg && npm run sign:macos",
+    "package:dmg:x64": "tauri build --target x86_64-apple-darwin --bundles dmg && npm run sign:macos"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.0",

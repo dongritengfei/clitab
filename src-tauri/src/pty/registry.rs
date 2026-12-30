@@ -201,74 +201,74 @@ impl Registry {
         lock(&self.tabs).iter().find(|t| t.id == id).cloned()
     }
 
-    /// A program (shell prompt, TUI, `echo -e`) set the terminal title.
-    /// Change-gated: a repaint storm must not become a write storm. Returns
-    /// true only when the stored title/flags actually changed.
-    pub fn set_title(&self, id: &str, title: &str, is_program_title: bool) -> bool {
+    /// Apply a change-gated mutation to one tab: lock, find, run `f` (which
+    /// returns whether anything changed), and persist only on a real change.
+    /// Every snapshot-relevant tab mutator funnels through here so the
+    /// lock-then-persist rule lives in one place.
+    fn mutate(&self, id: &str, f: impl FnOnce(&mut TabRecord) -> bool) -> bool {
         let changed = {
             let mut tabs = lock(&self.tabs);
             match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab)
-                    if tab.title != title || tab.has_program_title != is_program_title =>
-                {
-                    tab.title = title.to_string();
-                    tab.has_program_title = is_program_title;
-                    true
-                }
-                _ => false,
+                Some(tab) => f(tab),
+                None => false,
             }
         };
         if changed {
             self.persist();
         }
         changed
+    }
+
+    /// A program (shell prompt, TUI, `echo -e`) set the terminal title.
+    /// Change-gated: a repaint storm must not become a write storm. Returns
+    /// true only when the stored title/flags actually changed.
+    pub fn set_title(&self, id: &str, title: &str, is_program_title: bool) -> bool {
+        self.mutate(id, |tab| {
+            if tab.title == title && tab.has_program_title == is_program_title {
+                return false;
+            }
+            tab.title = title.to_string();
+            tab.has_program_title = is_program_title;
+            true
+        })
     }
 
     /// OSC 7 reported a new working directory. Returns true only when the
     /// value actually changed: the hook fires on every prompt, and only a
     /// real change is worth persisting (see the CwdChanged handler).
     pub fn set_cwd(&self, id: &str, cwd: &str) -> bool {
-        let changed = {
-            let mut tabs = lock(&self.tabs);
-            match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab) if tab.cwd != cwd => {
-                    tab.cwd = cwd.to_string();
-                    if !tab.has_program_title {
-                        tab.title = cwd.to_string();
-                    }
-                    true
-                }
-                _ => false,
+        self.mutate(id, |tab| {
+            if tab.cwd == cwd {
+                return false;
             }
-        };
-        if changed {
-            self.persist();
-        }
-        changed
+            tab.cwd = cwd.to_string();
+            if !tab.has_program_title {
+                tab.title = cwd.to_string();
+            }
+            true
+        })
     }
 
     /// Forget a program title and fall back to the working directory.
     /// Change-gated: fires on every turn end.
     pub fn clear_program_title(&self, id: &str) {
-        let changed = {
-            let mut tabs = lock(&self.tabs);
-            match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab) if tab.has_program_title => {
-                    tab.has_program_title = false;
-                    tab.title = tab.cwd.clone();
-                    true
-                }
-                _ => false,
+        self.mutate(id, |tab| {
+            if !tab.has_program_title {
+                return false;
             }
-        };
-        if changed {
-            self.persist();
-        }
+            tab.has_program_title = false;
+            tab.title = tab.cwd.clone();
+            true
+        });
     }
 
     /// The user is looking at this tab (the renderer reports every switch).
     /// Change-gated: tab clicks are frequent, disk writes must not be.
-    pub fn set_active(&self, id: &str) {
+    /// Returns false for an unknown tab (a stale report is a no-op).
+    pub fn set_active(&self, id: &str) -> bool {
+        if !lock(&self.tabs).iter().any(|t| t.id == id) {
+            return false;
+        }
         let changed = {
             let mut active = lock(&self.active);
             if active.as_deref() == Some(id) {
@@ -281,6 +281,7 @@ impl Registry {
         if changed {
             self.persist();
         }
+        true
     }
 
     pub fn active_id(&self) -> Option<String> {
@@ -291,38 +292,26 @@ impl Registry {
     /// the same binding re-arrives on every prompt of a session, and only
     /// the first (or a genuinely new session) is worth a write.
     pub fn set_session(&self, id: &str, binding: SessionBinding) {
-        let changed = {
-            let mut tabs = lock(&self.tabs);
-            match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab) if tab.session.as_ref() != Some(&binding) => {
-                    tab.session = Some(binding);
-                    true
-                }
-                _ => false,
+        self.mutate(id, |tab| {
+            if tab.session.as_ref() == Some(&binding) {
+                return false;
             }
-        };
-        if changed {
-            self.persist();
-        }
+            tab.session = Some(binding);
+            true
+        });
     }
 
     /// Agent liveness (spec D3): any hook event ⇒ `true`; shell-integration
     /// `claude-done` (PromptReady) ⇒ `false`. Change-gated: hook events are
     /// dense, transitions are rare.
     pub fn set_agent_running(&self, id: &str, running: bool) {
-        let changed = {
-            let mut tabs = lock(&self.tabs);
-            match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab) if tab.agent_running != running => {
-                    tab.agent_running = running;
-                    true
-                }
-                _ => false,
+        self.mutate(id, |tab| {
+            if tab.agent_running == running {
+                return false;
             }
-        };
-        if changed {
-            self.persist();
-        }
+            tab.agent_running = running;
+            true
+        });
     }
 
     /// The shell integration saw the agent binary itself launch (OSC 9
@@ -330,25 +319,15 @@ impl Registry {
     /// agent fires none — plus the kind restore needs for a plain relaunch.
     /// Change-gated like every other snapshot-relevant mutator.
     pub fn agent_started(&self, id: &str, agent: AgentKind, args: Vec<String>) {
-        let changed = {
-            let mut tabs = lock(&self.tabs);
-            match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab)
-                    if !tab.agent_running
-                        || tab.last_agent != Some(agent)
-                        || tab.last_agent_args != args =>
-                {
-                    tab.agent_running = true;
-                    tab.last_agent = Some(agent);
-                    tab.last_agent_args = args;
-                    true
-                }
-                _ => false,
+        self.mutate(id, |tab| {
+            if tab.agent_running && tab.last_agent == Some(agent) && tab.last_agent_args == args {
+                return false;
             }
-        };
-        if changed {
-            self.persist();
-        }
+            tab.agent_running = true;
+            tab.last_agent = Some(agent);
+            tab.last_agent_args = args;
+            true
+        });
     }
 
     /// The `<agent> --resume <sid>` line was injected into the tab's shell.
@@ -367,21 +346,14 @@ impl Registry {
     /// submitted prompt. Persists only on a win, matching the change-gated
     /// style of every other mutator.
     pub fn begin_resume(&self, id: &str) -> bool {
-        let won = {
-            let mut tabs = lock(&self.tabs);
-            match tabs.iter_mut().find(|t| t.id == id) {
-                Some(tab) if tab.resume_pending => {
-                    tab.resume_pending = false;
-                    tab.agent_running = true;
-                    true
-                }
-                _ => false,
+        self.mutate(id, |tab| {
+            if !tab.resume_pending {
+                return false;
             }
-        };
-        if won {
-            self.persist();
-        }
-        won
+            tab.resume_pending = false;
+            tab.agent_running = true;
+            true
+        })
     }
 
     /// Resume is impossible (transcript deleted, binding lost): the tab stays
@@ -390,18 +362,15 @@ impl Registry {
     /// deliberately KEPT: `session_history` can still serve the transcript
     /// if it reappears, and a later prompt hook revives the tab normally.
     pub fn cancel_resume(&self, id: &str) {
-        {
-            let mut tabs = lock(&self.tabs);
-            if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
-                tab.resume_pending = false;
-                tab.restored_session = false;
-                if tab.has_program_title {
-                    tab.has_program_title = false;
-                    tab.title = tab.cwd.clone();
-                }
+        self.mutate(id, |tab| {
+            tab.resume_pending = false;
+            tab.restored_session = false;
+            if tab.has_program_title {
+                tab.has_program_title = false;
+                tab.title = tab.cwd.clone();
             }
-        }
-        self.persist();
+            true
+        });
     }
 
     /// Mark a tab as waiting for input. Returns true only on the

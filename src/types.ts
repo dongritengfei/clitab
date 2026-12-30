@@ -35,30 +35,11 @@ export interface HistoryPrompt {
   msg: string;
 }
 
-export interface Tab {
-  id: string;
-  title: string;
-  cwd: string;
-  /** True when a program (e.g. Claude Code) owns the title, not the cwd. */
-  hasClaudeTitle: boolean;
-  /** Hook-protocol turn state; null until this tab's session speaks it. */
-  status: TabStatus | null;
-  /** Notification awaiting the user; null once seen or superseded. */
-  notice: TabNotice | null;
+/** A tab as the renderer holds it: the backend's `TabResponse` plus the
+ *  renderer-only flash flag. Contract changes stay in one place. */
+export interface Tab extends TabResponse {
   /** Renderer-only: the tab is asking for attention. */
   flashing: boolean;
-  /** Backend-owned: the tab is waiting for input (triage queue). Cleared
-   *  only by typing into it, never by switching. */
-  waiting: boolean;
-  /** Backend-owned: this tab was the looked-at one when the payload was
-   *  built (restore focuses it; backend-created tabs always set it). */
-  isActive: boolean;
-  /** Restored tab whose `--resume` has not been issued yet: the renderer
-   *  triggers it on first activation. */
-  pendingResume: boolean;
-  /** Restored tab with a live resume path: its session transcript's history
-   *  loads on first focus. */
-  restoredSession: boolean;
 }
 
 /** Shape returned by the `create_tab` / `list_tabs` commands. */

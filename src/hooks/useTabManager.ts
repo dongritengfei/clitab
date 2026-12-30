@@ -24,6 +24,7 @@ import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { loadBool, loadNumber, saveBool, saveNumber } from '../lib/prefs';
 import { getTerm } from '../lib/termRegistry';
 import { scrollLinesNow, scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
+import { TERM_THEME, describeError } from '../lib/termInput';
 import {
   displayOrder,
   historyEvents,
@@ -51,7 +52,7 @@ const FENCE = new Uint8Array(0);
 /** How long the jumped-to terminal line stays highlighted. */
 const HIGHLIGHT_MS = 1200;
 /** Same color as xterm's selectionBackground (Catppuccin surface2, translucent). */
-const HIGHLIGHT_COLOR = '#585b7066';
+const HIGHLIGHT_COLOR = TERM_THEME.selectionBackground;
 
 /** Terminal font size preference (View ▸ Zoom In / Zoom Out / Actual Size),
  * shared by every terminal and persisted across restarts. */
@@ -210,14 +211,13 @@ export function useTabManager(): TabManagerState {
 
   // The pane list rebuilt from the mount-order ids: its *order* comes from
   // paneIds alone, which is what keeps reorder out of the pane DOM.
-  const panes = useMemo(
-    () =>
-      paneIds.flatMap((id) => {
-        const tab = tabs.find((candidate) => candidate.id === id);
-        return tab ? [tab] : [];
-      }),
-    [paneIds, tabs]
-  );
+  const panes = useMemo(() => {
+    const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+    return paneIds.flatMap((id) => {
+      const tab = byId.get(id);
+      return tab ? [tab] : [];
+    });
+  }, [paneIds, tabs]);
 
   // Resolves once the `pty-output` listener is live: a tab may only ask for its
   // replay after that, or the replay and the live stream would interleave.
@@ -240,7 +240,7 @@ export function useTabManager(): TabManagerState {
     } catch (err) {
       // TAB_GONE (the tab closed mid-load) or any backend failure: history
       // is best-effort and must never surface an error banner.
-      console.debug('session_history failed:', messageOf(err));
+      console.debug('session_history failed:', describeError(err));
       return;
     }
     if (prompts.length === 0) return;
@@ -268,7 +268,7 @@ export function useTabManager(): TabManagerState {
       if (tab.pendingResume) {
         invoke('resume_tab', { tabId: tab.id })
           .then(() => loadSessionHistory(tab.id))
-          .catch((err) => console.debug('resume_tab failed:', messageOf(err)));
+          .catch((err) => console.debug('resume_tab failed:', describeError(err)));
       } else {
         void loadSessionHistory(tab.id);
       }
@@ -316,6 +316,18 @@ export function useTabManager(): TabManagerState {
     });
   }, []);
 
+  // Merge a backend-created tab into the local mirrors. A `list_tabs`
+  // snapshot taken after the tab existed can already contain it; appending
+  // again would mount two views for one PTY, so both mirrors id-dedup.
+  const upsertTab = useCallback((created: Tab) => {
+    setTabs((prev) =>
+      prev.some((tab) => tab.id === created.id)
+        ? prev.map((tab) => (tab.id === created.id ? created : tab))
+        : [...prev, created]
+    );
+    setPaneIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+  }, []);
+
   const createTab = useCallback(async () => {
     try {
       // Inherit the working directory of whichever tab is active *at this
@@ -323,21 +335,13 @@ export function useTabManager(): TabManagerState {
       // backend validates the path and falls back to home if it is gone.
       const active = tabsRef.current.find((tab) => tab.id === activeTabRef.current);
       const created = toTab(await invoke<TabResponse>('create_tab', { cwd: active?.cwd ?? null }));
-      setTabs((prev) =>
-        // A `list_tabs` snapshot taken after this tab existed can already
-        // contain it; appending again would mount two views for one PTY.
-        prev.some((tab) => tab.id === created.id)
-          ? prev.map((tab) => (tab.id === created.id ? created : tab))
-          : [...prev, created]
-      );
-      // Same id-dedup as tabs.
-      setPaneIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+      upsertTab(created);
       setActiveTabId(created.id);
       setError(null);
     } catch (err) {
       report(setError, 'Could not open a new tab', err);
     }
-  }, []);
+  }, [upsertTab]);
 
   const closeTab = useCallback(
     async (tabId: string) => {
@@ -354,7 +358,7 @@ export function useTabManager(): TabManagerState {
         await invoke('close_tab', { tabId });
         abandonTab(tabId);
       } catch (err) {
-        const message = messageOf(err);
+        const message = describeError(err);
         if (message.startsWith(TAB_GONE)) {
           // The shell exited on its own a moment ago; the tab is already gone
           // on the backend, so drop it locally instead of showing an error.
@@ -566,7 +570,7 @@ export function useTabManager(): TabManagerState {
       } catch (err) {
         // The tab can legitimately disappear while we are attaching to it
         // (open then immediately close); anything else is worth showing.
-        const message = messageOf(err);
+        const message = describeError(err);
         if (message.startsWith(TAB_GONE)) {
           console.debug('attach skipped, tab already closed:', message);
         } else {
@@ -616,7 +620,7 @@ export function useTabManager(): TabManagerState {
       });
     } catch (err) {
       // Typing into a tab that just closed is normal; keep it quiet.
-      console.debug('pty_input failed:', messageOf(err));
+      console.debug('pty_input failed:', describeError(err));
     }
   }, []);
 
@@ -624,7 +628,7 @@ export function useTabManager(): TabManagerState {
     try {
       await invoke('resize_pty', { tabId, rows, cols });
     } catch (err) {
-      console.debug('resize_pty failed:', messageOf(err));
+      console.debug('resize_pty failed:', describeError(err));
     }
   }, []);
 
@@ -836,7 +840,6 @@ export function useTabManager(): TabManagerState {
         }
         const newEvents = tracker.push({
           status: payload.status,
-          notice: payload.notice,
           answer: payload.answer,
         });
         // The backend models Claude Code's auto-submission of the queue head
@@ -1035,13 +1038,7 @@ export function useTabManager(): TabManagerState {
       // the mount-time list_tabs snapshot may already contain it.
       listen<TabResponse>('tab-created', ({ payload }) => {
         const created = toTab(payload);
-        setTabs((prev) =>
-          prev.some((tab) => tab.id === created.id)
-            ? prev.map((tab) => (tab.id === created.id ? created : tab))
-            : [...prev, created]
-        );
-        // Same id-dedup as tabs.
-        setPaneIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+        upsertTab(created);
         // Only the tab the backend marked active takes focus: startup restore
         // announces EVERY restored tab through this event, and exactly one of
         // them was the user's (services::open_tab's tabs — startup fallback,
@@ -1060,7 +1057,7 @@ export function useTabManager(): TabManagerState {
       // cleanup so the listener is removed as soon as it exists.
       listeners.forEach((promise) => promise.then((fn) => fn()));
     };
-  }, [abandonTab, maybeResume, outputReady]);
+  }, [abandonTab, maybeResume, outputReady, upsertTab]);
 
   return {
     tabs,
@@ -1091,13 +1088,7 @@ export function useTabManager(): TabManagerState {
 }
 
 function report(setError: (message: string | null) => void, prefix: string, err: unknown) {
-  setError(`${prefix}: ${messageOf(err)}`);
-}
-
-function messageOf(err: unknown): string {
-  if (typeof err === 'string') return err;
-  if (err instanceof Error) return err.message;
-  return String(err);
+  setError(`${prefix}: ${describeError(err)}`);
 }
 
 /** How far above the cursor to look for a turn's content line. */

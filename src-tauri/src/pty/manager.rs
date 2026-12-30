@@ -41,6 +41,27 @@ impl TabManager {
         }
     }
 
+    /// Spawn the PTY for an already-registered tab and file it in the session
+    /// map. On failure the registration is removed so no ghost tab survives.
+    /// Shared by `create_tab` and `restore_tab`, which differ only in how they
+    /// build the record.
+    fn spawn_session(&self, tab_id: &str, cwd: &str) -> Result<(), ManagerError> {
+        let session = match PtySession::new(
+            tab_id.to_string(),
+            cwd.to_string(),
+            self.app.clone(),
+            Arc::clone(&self.registry),
+        ) {
+            Ok(session) => Arc::new(session),
+            Err(e) => {
+                self.registry.remove(tab_id);
+                return Err(e.into());
+            }
+        };
+        lock(&self.sessions).insert(tab_id.to_string(), session);
+        Ok(())
+    }
+
     /// `cwd` is the directory the new tab should start in — typically the
     /// working directory of the tab that was active when the user asked for a
     /// new one. `None` (app startup) or a directory that no longer exists
@@ -54,20 +75,7 @@ impl TabManager {
         // that update must not be dropped because the tab was not known yet.
         let record = self.registry.insert(tab_id.clone(), cwd.clone());
 
-        let session = match PtySession::new(
-            tab_id.clone(),
-            cwd.clone(),
-            self.app.clone(),
-            Arc::clone(&self.registry),
-        ) {
-            Ok(session) => Arc::new(session),
-            Err(e) => {
-                self.registry.remove(&tab_id);
-                return Err(e.into());
-            }
-        };
-
-        lock(&self.sessions).insert(tab_id.clone(), session);
+        self.spawn_session(&tab_id, &cwd)?;
         // A new tab is by definition the one the user is about to look at.
         self.registry.set_active(&tab_id);
 
@@ -184,9 +192,7 @@ impl TabManager {
     /// (the snapshot's active index). Unknown tabs are ignored — a stale
     /// report is harmless, same contract as `ack_notice`.
     pub fn set_active(&self, tab_id: &str) {
-        if self.registry.get(tab_id).is_some() {
-            self.registry.set_active(tab_id);
-        }
+        self.registry.set_active(tab_id);
     }
 
     pub fn active_id(&self) -> Option<String> {
@@ -290,19 +296,7 @@ impl TabManager {
         };
         let record = self.registry.insert_record(record);
 
-        let session = match PtySession::new(
-            tab_id.clone(),
-            cwd,
-            self.app.clone(),
-            Arc::clone(&self.registry),
-        ) {
-            Ok(session) => Arc::new(session),
-            Err(e) => {
-                self.registry.remove(&tab_id);
-                return Err(e.into());
-            }
-        };
-        lock(&self.sessions).insert(tab_id.clone(), session);
+        self.spawn_session(&tab_id, &cwd)?;
         // Deliberately NO last_cwd save here: restored tabs re-open the
         // previous run's directories, they are not a fresh user choice —
         // the last-cwd file already reflects the last real one.
@@ -386,20 +380,12 @@ impl TabManager {
 
     /// Emit a `tab-title` event for a tab whose resume was cancelled, so the
     /// renderer replaces the dead session's program title with the reverted
-    /// cwd title. Mirrors the exact payload shape of the in-session.rs
-    /// emitter — the renderer has a single shape to pattern-match.
+    /// cwd title. Shares the in-session emitter's payload shape.
     fn emit_cancelled_title(app: &AppHandle, registry: &Registry, tab_id: &str) {
         let Some(record) = registry.get(tab_id) else {
             return;
         };
-        let _ = app.emit(
-            "tab-title",
-            serde_json::json!({
-                "tab_id": tab_id,
-                "title": record.title,
-                "program_title": record.has_program_title,
-            }),
-        );
+        PtySession::emit_title(app, tab_id, &record.title, record.has_program_title);
     }
 }
 

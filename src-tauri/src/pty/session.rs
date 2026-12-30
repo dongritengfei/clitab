@@ -221,8 +221,7 @@ impl PtySession {
                     }
                     // swap: only the first caller of a turn emits the flash.
                     if !flashed.swap(true, Ordering::Relaxed) {
-                        crate::attention::enter_waiting(&app, &registry, &tab_id);
-                        let _ = app.emit("tab-flash", serde_json::json!({ "tab_id": tab_id }));
+                        crate::attention::flash(&app, &registry, &tab_id);
                     }
                 }
             });
@@ -428,14 +427,7 @@ impl PtySession {
                     // The classification travels with the event so the
                     // renderer does not have to mirror (and drift from) this
                     // heuristic.
-                    let _ = app.emit(
-                        "tab-title",
-                        serde_json::json!({
-                            "tab_id": tab_id,
-                            "title": title,
-                            "program_title": is_program_title,
-                        }),
-                    );
+                    Self::emit_title(app, tab_id, &title, is_program_title);
                 }
             }
             OscEvent::CwdChanged(cwd) => {
@@ -452,8 +444,7 @@ impl PtySession {
                 }
             }
             OscEvent::Bell => {
-                crate::attention::enter_waiting(app, registry, tab_id);
-                let _ = app.emit("tab-flash", serde_json::json!({ "tab_id": tab_id }));
+                crate::attention::flash(app, registry, tab_id);
             }
             OscEvent::PromptReady => {
                 // The assistant's turn ended and the prompt came back.
@@ -468,8 +459,7 @@ impl PtySession {
                 *lock(last_activity) = Instant::now();
                 // After clear_program_title: the notification then carries the
                 // same title the tab bar shows (the cwd it reverted to).
-                crate::attention::enter_waiting(app, registry, tab_id);
-                let _ = app.emit("tab-flash", serde_json::json!({ "tab_id": tab_id }));
+                crate::attention::flash(app, registry, tab_id);
                 let _ = app.emit("prompt-ready", serde_json::json!({ "tab_id": tab_id }));
             }
             OscEvent::AgentStart { agent: cmd, args } => {
@@ -539,8 +529,7 @@ impl PtySession {
                 // re-enter waiting while the auto turn is running.
                 flashed.store(true, Ordering::Relaxed);
                 if outcome == StopOutcome::Idle {
-                    crate::attention::enter_waiting(app, registry, tab_id);
-                    let _ = app.emit("tab-flash", serde_json::json!({ "tab_id": tab_id }));
+                    crate::attention::flash(app, registry, tab_id);
                 }
                 // Deliberately does NOT touch program_active or the title:
                 // Claude Code is still running between turns. (Title revert
@@ -559,8 +548,7 @@ impl PtySession {
             }
             StatusEvent::Notify { msg } => {
                 registry.set_notice(tab_id, msg, now);
-                crate::attention::enter_waiting(app, registry, tab_id);
-                let _ = app.emit("tab-flash", serde_json::json!({ "tab_id": tab_id }));
+                crate::attention::flash(app, registry, tab_id);
             }
             // An answer means the user is already at the keyboard: no flash,
             // no waiting-queue entry — just a timeline record.
@@ -586,6 +574,20 @@ impl PtySession {
                 }),
             );
         }
+    }
+
+    /// Emit one `tab-title` snapshot. A single payload shape for every
+    /// emitter (the in-session title change and the manager's cancelled-resume
+    /// revert) so the renderer has one shape to pattern-match.
+    pub(crate) fn emit_title(app: &AppHandle, tab_id: &str, title: &str, program_title: bool) {
+        let _ = app.emit(
+            "tab-title",
+            serde_json::json!({
+                "tab_id": tab_id,
+                "title": title,
+                "program_title": program_title,
+            }),
+        );
     }
 
     /// Attach this tab's stream to the renderer: everything currently in the

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ISearchOptions } from '@xterm/addon-search';
 import { getTerm } from '../lib/termRegistry';
 import { getSearchAddon, setSearchTracking, syncMatchTextColors } from '../lib/searchAddon';
+import { TERM_THEME } from '../lib/termInput';
 
 interface SearchBarProps {
   /** The tab being searched: the bar always targets the active terminal. */
@@ -29,7 +30,7 @@ const DECORATIONS: ISearchOptions['decorations'] = {
    While the bar is open the selection background becomes the same opaque
    white, so selection and active decoration agree on Ghostty's color;
    close() puts the theme value back. */
-const THEME_SELECTION_BACKGROUND = '#585b7066';
+const THEME_SELECTION_BACKGROUND = TERM_THEME.selectionBackground;
 
 /**
  * ⌘F find bar floating over the active terminal (mounted only while open).

@@ -1,4 +1,5 @@
 import type { IBufferLine, Terminal as XTerm } from '@xterm/xterm';
+import { clamp } from './num';
 
 /**
  * One visual row of a terminal selection, ready for line-reflow decisions.
@@ -130,10 +131,6 @@ function measureLine(line: IBufferLine, cols: number): number {
     }
   }
   return Math.min(end, cols);
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
 }
 
 /** Column selections are rectangular by design; let xterm copy them verbatim. */

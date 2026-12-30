@@ -32,25 +32,15 @@ use std::path::{Path, PathBuf};
 /// identifier, not a brand statement. When an agent binary is launched as the
 /// command itself, preexec also announces the launch (OSC 9 `<agent>-start`)
 /// so a never-prompted agent still restores.
-const ZSH_SNIPPET: &str = r#"# clitab shell integration
-_clitab_claude_running=0
-_clitab_preexec() {
-    # zsh hands preexec_functions the typed line as $1 and the
-    # alias-expanded line as $2: `qoderd` must reach the strict binary match
-    # as `qoder --yolo`, or the launch signal (and its args) never fires.
-    local _clitab_cmd="${2:-$1}"
-    case "$_clitab_cmd" in
-        *[cC]laude*|*[qQ]oder*) _clitab_claude_running=1 ;;
-    esac
-    _clitab_agent_start "$_clitab_cmd"
-}
-_clitab_agent_start() {
-    # Strict launch signal: only the agent binary itself — the command's
-    # first word, basename-compared — may announce a start, because restore
-    # relaunches it. `vim claude.md` matches the loose glob above (harmless:
-    # a title revert) but must never trigger a relaunch. `qodercli`
-    # normalizes to the protocol name `qoder`. Any leading arguments are
-    # carried along so restore can replay launch flags such as `--yolo`.
+/// The strict agent-launch signal, byte-identical in both shells: only the
+/// agent binary itself (the command's first word, basename-compared) may
+/// announce a start, because restore relaunches it. `vim claude.md` matches
+/// the loose preexec glob (harmless: a title revert) but must never trigger a
+/// relaunch. `qodercli` normalizes to the protocol name `qoder`. Leading
+/// arguments ride along so restore can replay launch flags such as `--yolo`.
+/// Spliced into both snippets at the `__CLITAB_AGENT_START__` marker so the
+/// two shells cannot drift.
+const AGENT_START_FN: &str = r#"_clitab_agent_start() {
     local _clitab_bin="${1%% *}"
     _clitab_bin="${_clitab_bin##*/}"
     local _clitab_rest=""
@@ -69,6 +59,26 @@ _clitab_agent_start() {
             ;;
     esac
 }
+"#;
+
+/// Expand the shared agent-launch function into a shell snippet template.
+fn snippet(template: &str) -> String {
+    template.replace("__CLITAB_AGENT_START__", AGENT_START_FN)
+}
+
+const ZSH_SNIPPET: &str = r#"# clitab shell integration
+_clitab_claude_running=0
+_clitab_preexec() {
+    # zsh hands preexec_functions the typed line as $1 and the
+    # alias-expanded line as $2: `qoderd` must reach the strict binary match
+    # as `qoder --yolo`, or the launch signal (and its args) never fires.
+    local _clitab_cmd="${2:-$1}"
+    case "$_clitab_cmd" in
+        *[cC]laude*|*[qQ]oder*) _clitab_claude_running=1 ;;
+    esac
+    _clitab_agent_start "$_clitab_cmd"
+}
+__CLITAB_AGENT_START__
 _clitab_precmd() {
     printf '\e]7;file://%s%s\e\\' "$(hostname)" "$PWD"
     if [[ $_clitab_claude_running -eq 1 ]]; then
@@ -91,26 +101,7 @@ _clitab_preexec() {
     esac
     _clitab_agent_start "$1"
 }
-_clitab_agent_start() {
-    # Strict launch signal — see the zsh snippet for the rationale.
-    local _clitab_bin="${1%% *}"
-    _clitab_bin="${_clitab_bin##*/}"
-    local _clitab_rest=""
-    case "$1" in
-        *" "*) _clitab_rest="${1#* }" ;;
-    esac
-    case "$_clitab_bin" in
-        claude|qoder|qodercli)
-            local _clitab_agent="$_clitab_bin"
-            [[ $_clitab_agent == qodercli ]] && _clitab_agent=qoder
-            if [[ -n $_clitab_rest ]]; then
-                printf '\e]9;%s-start %s\e\\' "$_clitab_agent" "$_clitab_rest"
-            else
-                printf '\e]9;%s-start\e\\' "$_clitab_agent"
-            fi
-            ;;
-    esac
-}
+__CLITAB_AGENT_START__
 _clitab_prompt() {
     printf '\e]7;file://%s%s\e\\' "$(hostname)" "$PWD"
     if [[ $_clitab_claude_running -eq 1 ]]; then
@@ -205,7 +196,7 @@ done
 unset __clitab_rc
 "
     .to_string()
-        + BASH_SNIPPET;
+        + &snippet(BASH_SNIPPET);
 
     let rc_path = dir.join("bashrc");
     if fs::write(&rc_path, contents).is_err() {
@@ -253,7 +244,7 @@ fn zsh(tab_id: &str, shell_path: &str) -> Prepared {
 [[ -f \"${CLITAB_ZDOTDIR}/.zshrc\" ]] && source \"${CLITAB_ZDOTDIR}/.zshrc\"
 "
     .to_string()
-        + ZSH_SNIPPET;
+        + &snippet(ZSH_SNIPPET);
 
     if fs::write(dir.join(".zshrc"), contents).is_err() {
         let _ = fs::remove_dir_all(&dir);

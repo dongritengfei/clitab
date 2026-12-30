@@ -21,7 +21,10 @@
 use std::str;
 
 /// Longest OSC payload we are willing to accumulate before giving up on it.
-const MAX_OSC_LEN: usize = 4096;
+/// OSC 7777 turn-start events carry the user's full submitted prompt (plus
+/// session binding fields), which routinely exceeds the old 4 KiB cap — a
+/// longer prompt would drop the whole sequence and lose its timeline row.
+const MAX_OSC_LEN: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OscEvent {
@@ -93,7 +96,23 @@ impl OscParser {
     pub fn parse_with_end(&mut self, data: &[u8]) -> Vec<(usize, OscEvent)> {
         let mut events = Vec::new();
 
-        for (i, &byte) in data.iter().enumerate() {
+        let mut i = 0;
+        while i < data.len() {
+            // Ground state reacts only to ESC and BEL: jump straight to the
+            // next one instead of dispatching every plain-text byte (the
+            // overwhelmingly common case on a busy PTY).
+            if self.state == State::Ground {
+                let rest = &data[i..];
+                let skip = rest
+                    .iter()
+                    .position(|&b| b == 0x1b || b == 0x07)
+                    .unwrap_or(rest.len());
+                i += skip;
+                if i >= data.len() {
+                    break;
+                }
+            }
+            let byte = data[i];
             match self.state {
                 State::Ground => match byte {
                     0x1b => self.state = State::AfterEsc,
@@ -152,6 +171,7 @@ impl OscParser {
                     }
                 }
             }
+            i += 1;
         }
 
         events
@@ -356,10 +376,17 @@ fn parse_launch_args(raw: &str) -> Vec<String> {
     let args = without_resume_flags(&args);
     // Bound what gets persisted and replayed: an accidental paste must not
     // bloat the snapshot or the injected resume line.
-    if args.len() > 32 || args.iter().map(|a| a.len() + 1).sum::<usize>() > 1024 {
+    if !launch_args_within_budget(&args) {
         return Vec::new();
     }
     args
+}
+
+/// The size budget shared by the capture path (above) and the snapshot
+/// deserializer (`restore.rs`): at most 32 arguments and 1024 bytes including
+/// separators. One definition so the two ingress points cannot drift.
+pub(crate) fn launch_args_within_budget(args: &[String]) -> bool {
+    args.len() <= 32 && args.iter().map(|a| a.len() + 1).sum::<usize>() <= 1024
 }
 
 /// Drop an existing `--resume`/`-r` invocation before persisting launch args.
@@ -811,6 +838,24 @@ mod tests {
             events,
             vec![OscEvent::Clitab("{\"e\":\"tool\",\"tool\":\"Bash\"}".into())]
         );
+    }
+
+    /// A submitted prompt is echoed verbatim in the OSC 7777 payload: long
+    /// prompts (multi-KB pasted code / Chinese text) must still decode whole,
+    /// also when the sequence spans several PTY reads.
+    #[test]
+    fn osc7777_long_prompt_survives_chunked_reads() {
+        let msg = "长提示词".repeat(1000);
+        let payload = format!("{{\"e\":\"prompt\",\"msg\":\"{msg}\"}}");
+        assert!(payload.len() > 4096, "test payload must exceed the old cap");
+        let sequence = format!("\x1b]7777;{payload}\x1b\\");
+
+        let mut parser = OscParser::new();
+        let mut events = Vec::new();
+        for chunk in sequence.as_bytes().chunks(1024) {
+            events.extend(parser.parse(chunk));
+        }
+        assert_eq!(events, vec![OscEvent::Clitab(payload)]);
     }
 
     /// The rejoin also makes multi-semicolon titles faithful instead of

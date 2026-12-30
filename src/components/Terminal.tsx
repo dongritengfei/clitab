@@ -481,13 +481,14 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     const scanForScrollbackClear = (chunk: Uint8Array): boolean => {
       const prev = scrollbackClearTail;
       const total = prev.length + chunk.length;
+      const byteAt = (k: number) => (k < prev.length ? prev[k] : chunk[k - prev.length]);
       let found = false;
       for (let i = 0; i + SCROLLBACK_CLEAR.length <= total; i++) {
+        // The sequence starts with ESC; skip every other first byte outright.
+        if (byteAt(i) !== SCROLLBACK_CLEAR[0]) continue;
         let match = true;
-        for (let j = 0; j < SCROLLBACK_CLEAR.length; j++) {
-          const k = i + j;
-          const byte = k < prev.length ? prev[k] : chunk[k - prev.length];
-          if (byte !== SCROLLBACK_CLEAR[j]) {
+        for (let j = 1; j < SCROLLBACK_CLEAR.length; j++) {
+          if (byteAt(i + j) !== SCROLLBACK_CLEAR[j]) {
             match = false;
             break;
           }
@@ -500,8 +501,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       const keep = Math.min(SCROLLBACK_CLEAR.length - 1, total);
       const tail = new Uint8Array(keep);
       for (let i = 0; i < keep; i++) {
-        const k = total - keep + i;
-        tail[i] = (k < prev.length ? prev[k] : chunk[k - prev.length]) ?? 0;
+        tail[i] = byteAt(total - keep + i) ?? 0;
       }
       scrollbackClearTail = tail;
       return found;
@@ -621,11 +621,17 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       evaluateStripRef.current();
     }
 
+    function matchRepaintAnchor(
+      buffer: typeof term.buffer.active,
+      anchor: ContentAnchor
+    ): number | null {
+      return findContentAnchorTarget(buffer, buffer.baseY + buffer.cursorY, anchor);
+    }
+
     function positionRepaintNow(anchor: ContentAnchor) {
       const buffer = term.buffer.active;
       if (buffer.type === 'alternate') return;
-      const completedRows = buffer.baseY + buffer.cursorY;
-      const matched = findContentAnchorTarget(buffer, completedRows, anchor);
+      const matched = matchRepaintAnchor(buffer, anchor);
       const target = matched !== null ? matched : fallbackContentAnchorTarget(buffer, anchor);
       applyRepaintTarget(target);
     }
@@ -642,8 +648,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         evaluateStripRef.current();
         return;
       }
-      const completedRows = buffer.baseY + buffer.cursorY;
-      const matched = findContentAnchorTarget(buffer, completedRows, anchor);
+      const matched = matchRepaintAnchor(buffer, anchor);
       const target = matched !== null ? matched : fallbackContentAnchorTarget(buffer, anchor);
       applyRepaintTarget(target);
     }
@@ -734,8 +739,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
             if (after) after();
             return;
           }
-          const completedRows = buffer.baseY + buffer.cursorY;
-          const matched = findContentAnchorTarget(buffer, completedRows, anchor);
+          const matched = matchRepaintAnchor(buffer, anchor);
           if (matched === null && performance.now() < repaintDeadline) {
             // The burst may have paused before the anchor content arrived;
             // keep the anchor alive for one grace window in case it resumes.

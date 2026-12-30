@@ -5,6 +5,7 @@
 
 use crate::status::{AgentKind, SessionBinding};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::DeserializeOwned;
 use std::path::Path;
 
 const FILE: &str = "tab-snapshot.json";
@@ -74,44 +75,42 @@ impl Snapshot {
     }
 }
 
-/// Tolerant deserialize for `SnapshotTab.session`: tries the real
-/// `SessionBinding` deserialize (which enforces the sid charset guard), and
-/// on ANY serde error — hostile sid, unknown agent, malformed payload —
-/// falls back to `None`. A corrupt binding must degrade to "no session",
-/// never sink the whole tab or the snapshot file. The serde error type
-/// requires `IntoDeserializer` juggling; `Option::deserialize` + explicit
-/// error swallowing keeps the call site honest.
+/// Tolerant deserialize shared by the snapshot's optional fields: read a
+/// generic `Value` first, then try the real type, swallowing ANY serde error
+/// into `fallback`. A corrupt field must degrade to "absent", never sink the
+/// whole tab or the snapshot file. `null` falls through the `Option`
+/// deserialize naturally.
+fn tolerant<'de, D, T>(deserializer: D, fallback: T) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(fallback);
+    };
+    Ok(serde_json::from_value::<T>(value).unwrap_or(fallback))
+}
+
+/// `SnapshotTab.session`: the real `SessionBinding` deserialize enforces the
+/// sid charset guard; a hostile sid, unknown agent or malformed payload
+/// degrades to `None` (the tab still restores as a plain shell).
 fn deserialize_tolerant_session<'de, D>(
     deserializer: D,
 ) -> Result<Option<SessionBinding>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    // Deserialize as a generic Value first so we can swallow binding-level
-    // errors while still rejecting structurally-wrong payloads (null → None
-    // falls through the Option deserialize naturally).
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    match serde_json::from_value::<SessionBinding>(value) {
-        Ok(binding) => Ok(Some(binding)),
-        Err(_) => Ok(None),
-    }
+    tolerant(deserializer, None)
 }
 
-/// Same tolerance policy as the session, one level simpler: an unknown or
-/// malformed agent kind becomes `None` (restore then declines the plain
-/// relaunch), never a snapshot-wide failure.
+/// Same tolerance policy: an unknown or malformed agent kind becomes `None`
+/// (restore then declines the plain relaunch), never a snapshot-wide failure.
 fn deserialize_tolerant_agent<'de, D>(deserializer: D) -> Result<Option<AgentKind>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_value::<AgentKind>(value).ok())
+    tolerant(deserializer, None)
 }
 
 /// Launch arguments come from the PTY and are replayed into a shell at resume
@@ -122,15 +121,8 @@ fn deserialize_tolerant_args<'de, D>(deserializer: D) -> Result<Vec<String>, D::
 where
     D: Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    let Ok(args) = serde_json::from_value::<Vec<String>>(value) else {
-        return Ok(Vec::new());
-    };
-    let valid = args.len() <= 32
-        && args.iter().map(|a| a.len() + 1).sum::<usize>() <= 1024
+    let args: Vec<String> = tolerant(deserializer, Vec::new())?;
+    let valid = crate::osc::launch_args_within_budget(&args)
         && args.iter().all(|a| !a.chars().any(|c| c.is_control()));
     Ok(if valid { args } else { Vec::new() })
 }

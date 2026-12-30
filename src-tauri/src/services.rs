@@ -45,14 +45,26 @@ impl ServiceState {
 
 /// Normalize whatever string the pasteboard carried into a filesystem path:
 /// the first non-empty line (multi-selection puts several), `file://` URLs
-/// percent-decoded, anything else taken literally.
+/// resolved through the shared file-URL parser, anything else taken literally.
 pub fn target_from_raw(raw: &str) -> Option<PathBuf> {
     let first = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let path = match first.strip_prefix("file://") {
-        Some(rest) => percent_decode(rest.split(['?', '#']).next().unwrap_or(rest)),
-        None => first.to_string(),
-    };
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    if first.starts_with("file://") {
+        return file_url_path(first);
+    }
+    Some(PathBuf::from(first))
+}
+
+/// Resolve a URL string to a filesystem path through NSURL, which understands
+/// both the file-reference URLs (`file:///.file/id=<vol>.<fid>`) that
+/// pasteboards carry and percent-encoding in ordinary `file://` URLs. `None`
+/// when the string does not parse as a URL or carries no path; callers fall
+/// back to the pure string parser. Shared by the Finder service and the
+/// clipboard paste path so the two cannot drift.
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_file_url(raw: &str) -> Option<String> {
+    use objc2_foundation::{NSString, NSURL};
+    let url = NSURL::URLWithString(&NSString::from_str(raw))?;
+    url.path().map(|p| p.to_string())
 }
 
 /// What a right-click target means for a new tab: a directory opens as-is;
@@ -379,7 +391,7 @@ mod provider {
     use objc2_app_kit::{
         NSApplication, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
     };
-    use objc2_foundation::{NSString, NSURL};
+    use objc2_foundation::NSString;
     use std::sync::{Arc, Mutex};
     use tauri::AppHandle;
 
@@ -449,19 +461,9 @@ mod provider {
             .map(|s| s.to_string())
             // The services pasteboard carries file *reference* URLs
             // (file:///.file/id=…); only NSURL resolves those to a path.
-            .map(|raw| resolve_file_url(&raw).unwrap_or(raw));
+            .map(|raw| super::resolve_file_url(&raw).unwrap_or(raw));
         let st = pboard.stringForType(string).map(|s| s.to_string());
         fu.or(st)
-    }
-
-    /// Resolve a URL string to a filesystem path through NSURL, which
-    /// understands both the file-reference URLs (`file:///.file/id=<vol>.<fid>`)
-    /// that services pasteboards actually carry and percent-encoding in
-    /// ordinary `file://` URLs. `None` when the string does not parse as a
-    /// URL or carries no path; callers fall back to the pure string parser.
-    fn resolve_file_url(raw: &str) -> Option<String> {
-        let url = NSURL::URLWithString(&NSString::from_str(raw))?;
-        url.path().map(|p| p.to_string())
     }
 
     #[cfg(test)]
@@ -477,7 +479,7 @@ mod provider {
         /// while at it.
         #[test]
         fn file_urls_resolve_through_nsurl() {
-            use super::resolve_file_url;
+            use crate::services::resolve_file_url;
             use objc2_foundation::{NSString, NSURL};
             assert_eq!(resolve_file_url("file:///tmp").as_deref(), Some("/tmp"));
             assert_eq!(

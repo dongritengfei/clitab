@@ -27,6 +27,8 @@ export const TERM_THEME: ITheme = {
   selectionBackground: '#585b7066',
 };
 
+const ENCODER = new TextEncoder();
+
 /**
  * Key encodings xterm.js does not produce itself. Returns nothing; the
  * handler lives as long as the terminal instance.
@@ -51,7 +53,7 @@ export function attachKeyEncoding(
       !event.metaKey
     ) {
       if (event.type === 'keydown' && !event.repeat) {
-        send(new TextEncoder().encode('\x1b[13;2u'));
+        send(ENCODER.encode('\x1b[13;2u'));
       }
       return false;
     }
@@ -157,7 +159,7 @@ export function attachImeRecovery(container: HTMLElement, send: SendBytes): () =
     if (ie.inputType !== 'insertText' || ie.isComposing || composing || !ie.data) return;
     if (!keyDownSeen) return; // xterm's gate passed: it sent ev.data itself
     if (lastKeyDownKey === ie.data) return; // keydown path already sent it
-    send(new TextEncoder().encode(ie.data));
+    send(ENCODER.encode(ie.data));
     const ta = container.querySelector('textarea');
     if (ta) ta.value = ''; // hygiene only: nothing reads the textarea again
   };
@@ -331,7 +333,7 @@ export function attachTerminalPaste(
   };
 }
 
-function describeError(err: unknown): string {
+export function describeError(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err instanceof Error) return err.message;
   return String(err);

@@ -1,4 +1,4 @@
-import type { HistoryPrompt, TabAnswer, TabNotice, TabStatus } from '../types';
+import type { HistoryPrompt, TabAnswer, TabStatus } from '../types';
 
 /** The events the timeline tracks: a log of the *user's* own inputs — the
  *  prompts they submitted and the answers they picked. Everything Claude
@@ -38,7 +38,6 @@ export interface TimelineEvent {
 /** A tab's full protocol state as carried by one `tab-status` payload. */
 export interface StatusSnapshot {
   status: TabStatus | null;
-  notice: TabNotice | null;
   answer: TabAnswer | null;
 }
 
@@ -62,7 +61,7 @@ export const MAX_TIMELINE_EVENTS = 500;
  * execution time (`stampQueuedStarts`).
  */
 export class TimelineTracker {
-  private prev: StatusSnapshot = { status: null, notice: null, answer: null };
+  private prev: StatusSnapshot = { status: null, answer: null };
   private nextId = 1;
 
   /** Feed one payload's snapshot; returns the newly detected events (oldest first). */

@@ -112,6 +112,12 @@ pub fn save_pasted_image(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
             if !name.starts_with(IMAGE_PREFIX) || !name.ends_with(IMAGE_SUFFIX) {
                 continue;
             }
+            // Identical bytes imply identical length: skip the full read for
+            // any file whose size already rules out a match.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() != png.len() as u64 {
+                continue;
+            }
             if std::fs::read(&path).is_ok_and(|existing| existing == png) {
                 return Ok(path);
             }
@@ -144,14 +150,7 @@ fn read_clipboard() -> Result<ClipboardContent, String> {
         NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeFileURL,
         NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     };
-    use objc2_foundation::{NSDictionary, NSString, NSURL};
-
-    fn resolve_file_url(raw: &str) -> Option<String> {
-        // Finder can write file-reference URLs (file:///.file/id=…) as well as
-        // ordinary file URLs; NSURL resolves both and percent-decodes.
-        let url = NSURL::URLWithString(&NSString::from_str(raw))?;
-        url.path().map(|p| p.to_string())
-    }
+    use objc2_foundation::NSDictionary;
 
     let pboard = NSPasteboard::generalPasteboard();
     // SAFETY: the pasteboard type constants are immutable `extern static`s.
@@ -170,14 +169,14 @@ fn read_clipboard() -> Result<ClipboardContent, String> {
             let Some(raw) = item.stringForType(file_url_type) else {
                 continue;
             };
-            if let Some(path) = resolve_file_url(&raw.to_string()) {
+            if let Some(path) = crate::services::resolve_file_url(&raw.to_string()) {
                 paths.push(path);
             }
         }
     }
     if paths.is_empty() {
         if let Some(raw) = pboard.stringForType(file_url_type) {
-            if let Some(path) = resolve_file_url(&raw.to_string()) {
+            if let Some(path) = crate::services::resolve_file_url(&raw.to_string()) {
                 paths.push(path);
             }
         }

@@ -5,6 +5,7 @@ import { Terminal } from './components/Terminal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { useTabManager } from './hooks/useTabManager';
 import { loadNumber, saveNumber } from './lib/prefs';
+import { clamp } from './lib/num';
 import type { TimelineEvent } from './lib/timeline';
 import './App.css';
 
@@ -43,10 +44,6 @@ const TIMELINE_MAX = 480;
 
 /** Which column a splitter drag resizes. */
 type Splitter = 'sidebar' | 'timeline';
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
 
 function App() {
   const {

@@ -169,11 +169,7 @@ pub fn decode_session(json: &str) -> Option<SessionBinding> {
         a: Option<String>,
     }
     let wire: SessionWire = serde_json::from_str(json).ok()?;
-    let agent = match wire.a?.as_str() {
-        "claude" => AgentKind::Claude,
-        "qoder" => AgentKind::Qoder,
-        _ => return None,
-    };
+    let agent = AgentKind::from_cmd(&wire.a?)?;
     let sid = wire.sid?;
     if !is_valid_sid(&sid) {
         return None;

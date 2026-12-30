@@ -11,6 +11,7 @@ import {
   type SendBytes,
 } from '../lib/termInput';
 import { scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
+import { clamp } from '../lib/num';
 
 /**
  * Imperative bridge to the parent (Terminal.tsx). The mirror only exists
@@ -89,10 +90,6 @@ const textEncoder = new TextEncoder();
     ~23 rows on a 40-row grid, and every block is blank-delimited above and
     below, so the scan finds the true extent — the cap is only a fuse. */
 const MAX_CONTENT_ROWS = 30;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
 
 /** The strip's height in grid rows plus the mirror's downward shift inside
  * the clipped host (0 = rows sit exactly over the primary's). */

@@ -68,6 +68,16 @@ pub fn enter_waiting(app: &AppHandle, registry: &Registry, tab_id: &str) {
     post_notification(tab_id, &title);
 }
 
+/// Ring a tab for attention: enter the triage queue and emit `tab-flash`.
+/// Every flash trigger goes through here so the queue entry and the renderer
+/// event can never drift apart (a flash without `enter_waiting` would skip
+/// the badge/notification). Call after any registry title updates so a
+/// notification carries the title the tab bar currently shows.
+pub fn flash(app: &AppHandle, registry: &Registry, tab_id: &str) {
+    enter_waiting(app, registry, tab_id);
+    let _ = app.emit("tab-flash", serde_json::json!({ "tab_id": tab_id }));
+}
+
 /// The user typed into this tab: it answered, leave the queue.
 pub fn respond(app: &AppHandle, registry: &Registry, tab_id: &str) {
     if !registry.clear_waiting(tab_id) {

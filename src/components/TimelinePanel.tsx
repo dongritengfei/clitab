@@ -8,8 +8,6 @@ interface TimelinePanelProps {
   tabId: string | null;
   /** The active tab's events, oldest first. */
   events: TimelineEvent[];
-  /** True when the event's terminal line has left the scrollback. */
-  isStale: (eventId: number) => boolean;
   onNavigate: (eventId: number) => void;
 }
 
@@ -36,18 +34,14 @@ function labelOf(ev: TimelineEvent): string {
 
 interface TimelineRowProps {
   ev: TimelineEvent;
-  stale: boolean;
   onNavigate: (eventId: number) => void;
 }
 
-const TimelineRow = React.memo(function TimelineRow({ ev, stale, onNavigate }: TimelineRowProps) {
+const TimelineRow = React.memo(function TimelineRow({ ev, onNavigate }: TimelineRowProps) {
   const historical = ev.historical === true;
   return (
     <button
-      className={`timeline-event kind-${ev.kind}${stale ? ' stale' : ''}${
-        historical ? ' historical' : ''
-      }`}
-      disabled={stale}
+      className={`timeline-event kind-${ev.kind}${historical ? ' historical' : ''}`}
       // WKWebView's tap-to-click synthesis intermittently drops the
       // synthesized click; mousedown always arrives. Keyboard activation
       // (detail 0) still arrives as a click.
@@ -60,9 +54,7 @@ const TimelineRow = React.memo(function TimelineRow({ ev, stale, onNavigate }: T
       title={
         historical
           ? "Jump to this prompt in the resumed terminal (from the session's transcript)"
-          : stale
-            ? 'This point has scrolled out of the terminal history'
-            : 'Jump to this point in the terminal'
+          : 'Jump to this point in the terminal'
       }
     >
       <span className="timeline-dot" aria-hidden="true" />
@@ -96,7 +88,6 @@ const TimelinePanelImpl: React.FC<TimelinePanelProps> = ({
   width,
   tabId,
   events,
-  isStale,
   onNavigate,
 }) => {
   const listRef = useRef<HTMLDivElement>(null);
@@ -138,7 +129,7 @@ const TimelinePanelImpl: React.FC<TimelinePanelProps> = ({
           </div>
         ) : (
           ordered.map((ev) => (
-            <TimelineRow key={ev.id} ev={ev} stale={isStale(ev.id)} onNavigate={onNavigate} />
+            <TimelineRow key={ev.id} ev={ev} onNavigate={onNavigate} />
           ))
         )}
       </div>

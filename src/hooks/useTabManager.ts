@@ -14,6 +14,7 @@ import {
   type TabExitPayload,
   type TabFlashPayload,
   type TabNotice,
+  type TabAnswer,
   type TabResponse,
   type TabStatus,
   type TabStatusPayload,
@@ -22,7 +23,14 @@ import {
 } from '../types';
 import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { loadBool, loadNumber, saveBool, saveNumber } from '../lib/prefs';
-import { getTerm } from '../lib/termRegistry';
+import { getTerm, onTermReady } from '../lib/termRegistry';
+import { clearTermSnapshot, pruneTermSnapshots } from '../lib/termSnapshot';
+import {
+  clearPersistedTimeline,
+  loadAllPersistedTimelines,
+  prunePersistedTimelines,
+  savePersistedTimeline,
+} from '../lib/timelineStore';
 import { scrollLinesNow, scrollToBottomNow, scrollToTopNow } from '../lib/termScroll';
 import { TERM_THEME, describeError } from '../lib/termInput';
 import {
@@ -39,7 +47,19 @@ import type { IDecoration, IMarker, Terminal as XTerm } from '@xterm/xterm';
 /** `isReplay` marks the attach-time ring replay, as opposed to live output.
  * `done` rides on fence writes (see the tab-status listener): xterm invokes it
  * once that write — and everything queued before it — has been parsed. */
-type OutputHandler = (chunk: Uint8Array, isReplay?: boolean, done?: () => void) => void;
+export interface AttachStreamResult {
+  replayEnd: number;
+  /** True when the attach resumed from the renderer's snapshot position and
+   *  only streamed the bytes after it (instead of sending the full ring). */
+  usedResume: boolean;
+}
+
+type OutputHandler = (
+  chunk: Uint8Array,
+  isReplay?: boolean,
+  done?: () => void,
+  endSeq?: number
+) => void;
 
 /** Internal sink: a live chunk plus its absolute position in the byte stream.
  * An empty chunk with `done` set is a fence: no bytes, just a callback ordered
@@ -120,8 +140,16 @@ export interface TabManagerState {
    * immediately; `persist` also writes the arrangement to the registry, so a
    * webview reload restores the user's order. */
   reorderTab: (tabId: string, toIndex: number, persist?: boolean) => void;
-  /** Subscribe `handler` to a tab's output, after replaying what it missed. */
-  attachTab: (tabId: string, handler: OutputHandler) => Promise<void>;
+  /** Subscribe `handler` to a tab's output, after replaying what it missed.
+   *  `resumeFrom` is the stream position captured by a restored terminal
+   *  snapshot: when the backend ring still covers it, only the tail after it
+   *  is delivered (as continuation output) instead of a full replay. */
+  attachTab: (
+    tabId: string,
+    handler: OutputHandler,
+    resumeFrom?: number,
+    onDecision?: (usedResume: boolean) => void
+  ) => Promise<AttachStreamResult>;
   detachTab: (tabId: string) => void;
   writeInput: (tabId: string, data: Uint8Array) => Promise<void>;
   resizePty: (tabId: string, rows: number, cols: number) => Promise<void>;
@@ -139,8 +167,6 @@ export interface TabManagerState {
   inputStripFocusNonce: number;
   /** Per-tab timeline of key hook-protocol events (renderer-only history). */
   timelines: Record<string, TimelineEvent[]>;
-  /** Keys `${tabId}:${eventId}` whose terminal line left the scrollback. */
-  staleEvents: ReadonlySet<string>;
   /** Scroll the tab's terminal to a timeline event and highlight the line. */
   navigateToEvent: (tabId: string, eventId: number) => void;
 }
@@ -162,7 +188,6 @@ export function useTabManager(): TabManagerState {
     loadNumber(FONT_SIZE_KEY, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT)
   );
   const [timelines, setTimelines] = useState<Record<string, TimelineEvent[]>>({});
-  const [staleEvents, setStaleEvents] = useState<ReadonlySet<string>>(() => new Set());
   const [inputStripEnabled, setInputStripEnabled] = useState(() =>
     loadBool(INPUT_STRIP_KEY, true)
   );
@@ -175,6 +200,12 @@ export function useTabManager(): TabManagerState {
   // ref (tabId → eventId → marker), never in state.
   const trackers = useRef(new Map<string, TimelineTracker>());
   const markers = useRef(new Map<string, Map<number, IMarker>>());
+  // Restored timeline markers: eventId → persisted offset from the cursor
+  // line, plus the terminal each tab's markers were bound to (so a StrictMode
+  // remount rebinds against the replacement xterm instance).
+  const restoredOffsets = useRef(new Map<string, Map<number, number>>());
+  const boundTerms = useRef(new Map<string, XTerm>());
+  const readyUnsubs = useRef(new Map<string, () => void>());
   // Restored tabs whose lazy resume/history load has already been triggered:
   // first focus fires it exactly once per app run (and guards the double
   // invoke of dev-mode StrictMode).
@@ -229,6 +260,77 @@ export function useTabManager(): TabManagerState {
     return { promise, resolve };
   }, []);
 
+  /** Persist every tab's event list and current marker anchors. Markers are
+   *  stored as offsets from the cursor line so a snapshot with trimmed
+   *  scrollback still rebinds them onto the right rows. */
+  const persistTimelinesNow = useCallback(() => {
+    for (const [tabId, events] of Object.entries(timelinesRef.current)) {
+      if (events.length === 0) continue;
+      const markerMap = markers.current.get(tabId);
+      const term = getTerm(tabId);
+      const cursorLine = term ? term.buffer.active.baseY + term.buffer.active.cursorY : null;
+      const lines: Record<string, number> = {};
+      for (const ev of events) {
+        if (ev.historical || ev.id <= 0) continue;
+        const marker = markerMap?.get(ev.id);
+        if (marker && !marker.isDisposed && cursorLine !== null) {
+          lines[String(ev.id)] = marker.line - cursorLine;
+        }
+      }
+      savePersistedTimeline(tabId, { events, lines });
+    }
+  }, []);
+
+  const bindRestoredMarkers = useCallback(
+    (tabId: string, term: XTerm, snapshotRestored: boolean) => {
+      if (boundTerms.current.get(tabId) === term) return;
+      boundTerms.current.set(tabId, term);
+      const offsets = restoredOffsets.current.get(tabId);
+      if (!offsets) return;
+      if (snapshotRestored) {
+        // Rebuilt from replay bytes has no valid old line numbers: leave the
+        // markers unbound; navigation falls back to locating the event text.
+        const markerMap = new Map<number, IMarker>();
+        markers.current.set(tabId, markerMap);
+        const buffer = term.buffer.active;
+        const cursorLine = buffer.baseY + buffer.cursorY;
+        for (const [eventId, offset] of offsets) {
+          const line = cursorLine + offset;
+          if (line < 0 || line >= buffer.length) continue;
+          const marker = term.registerMarker(offset);
+          if (marker) markerMap.set(eventId, marker);
+        }
+      }
+      persistTimelinesNow();
+    },
+    [persistTimelinesNow]
+  );
+
+  const subscribeRestoredMarkers = useCallback(
+    (tabId: string) => {
+      if (readyUnsubs.current.has(tabId)) return;
+      const unsub = onTermReady(tabId, ({ term, snapshotRestored }) => {
+        bindRestoredMarkers(tabId, term, snapshotRestored);
+      });
+      readyUnsubs.current.set(tabId, unsub);
+    },
+    [bindRestoredMarkers]
+  );
+
+  useEffect(() => {
+    persistTimelinesNow();
+  }, [timelines, persistTimelinesNow]);
+
+  useEffect(() => {
+    const persist = () => persistTimelinesNow();
+    window.addEventListener('pagehide', persist);
+    window.addEventListener('beforeunload', persist);
+    return () => {
+      window.removeEventListener('pagehide', persist);
+      window.removeEventListener('beforeunload', persist);
+    };
+  }, [persistTimelinesNow]);
+
   // Prepend the resumed session's transcript prompts as display-only history
   // rows. They share the live timeline's array and cap; historical rows have
   // negative ids and no markers, so cap-trimming them needs no marker
@@ -279,21 +381,18 @@ export function useTabManager(): TabManagerState {
   const abandonTab = useCallback((tabId: string) => {
     handlers.current.delete(tabId);
     trackers.current.delete(tabId);
-    // The tab's markers die with its terminal instance; dropping the map
-    // first also disarms their onDispose guards (see the tab-status
-    // listener), so a closing tab never re-adds stale keys.
+    // The tab's markers die with its terminal instance.
     markers.current.delete(tabId);
+    restoredOffsets.current.delete(tabId);
+    boundTerms.current.delete(tabId);
+    readyUnsubs.current.get(tabId)?.();
+    readyUnsubs.current.delete(tabId);
+    clearPersistedTimeline(tabId);
+    clearTermSnapshot(tabId);
     resumedTabs.current.delete(tabId);
     setTimelines((prev) => {
       const { [tabId]: _dropped, ...rest } = prev;
       return rest;
-    });
-    setStaleEvents((prev) => {
-      let next: Set<string> | null = null;
-      for (const key of prev) {
-        if (key.startsWith(`${tabId}:`)) (next ??= new Set(prev)).delete(key);
-      }
-      return next ?? prev;
     });
     setPaneIds((prev) => prev.filter((id) => id !== tabId));
     // All tab-list math happens inside the setTabs updater: two tab-exit
@@ -541,13 +640,18 @@ export function useTabManager(): TabManagerState {
   );
 
   const attachTab = useCallback(
-    async (tabId: string, handler: OutputHandler) => {
+    async (
+      tabId: string,
+      handler: OutputHandler,
+      resumeFrom?: number,
+      onDecision?: (usedResume: boolean) => void
+    ): Promise<AttachStreamResult> => {
       // Anything arriving while we catch up is queued, so the replay is always
       // written before the live stream instead of being interleaved with it.
       let live = false;
       const queued: { chunk: Uint8Array; seq: number; done?: () => void }[] = [];
       const subscription: StreamSink = (chunk, seq, done) => {
-        if (live) handler(chunk, false, done);
+        if (live) handler(chunk, false, done, seq + chunk.byteLength);
         else queued.push({ chunk, seq, done });
       };
       handlers.current.set(tabId, subscription);
@@ -555,18 +659,41 @@ export function useTabManager(): TabManagerState {
       // Stream position the replay covers up to; queued chunks below it were
       // already written by the replay and must not be written twice.
       let replayEnd = 0;
+      let usedResume = false;
+      let decided = false;
       try {
         await outputReady.promise;
         // If the view was remounted while we were waiting (React does this in
         // dev), the newer attach must take the replay; consuming it here would
         // hand the shell's first screen to a disposed terminal.
-        if (handlers.current.get(tabId) !== subscription) return;
+        if (handlers.current.get(tabId) !== subscription) {
+          return { replayEnd, usedResume };
+        }
 
         // Everything the PTY produced so far, oldest first; live chunks follow.
         const response = await invoke<AttachStreamResponse>('attach_stream', { tabId });
         replayEnd = response.replayEnd;
         const bytes = base64ToBytes(response.data);
-        if (bytes.length > 0) handler(bytes, true);
+        const replayStart = replayEnd - bytes.length;
+        const canResume =
+          resumeFrom !== undefined &&
+          resumeFrom >= replayStart &&
+          resumeFrom <= replayEnd;
+        usedResume = canResume;
+        decided = true;
+        // Tell the terminal whether its restored snapshot will be continued
+        // or thrown away before any replay bytes are queued: timeline markers
+        // must bind to the snapshot before the tail can move the cursor.
+        onDecision?.(canResume);
+        if (canResume) {
+          // The restored snapshot already reflects everything up to
+          // `resumeFrom`; send only what the ring kept after it as ordinary
+          // continuation output so the TUI is never replayed/cleared.
+          const tail = bytes.subarray(resumeFrom - replayStart);
+          if (tail.length > 0) handler(tail, false, undefined, replayEnd);
+        } else if (bytes.length > 0) {
+          handler(bytes, true, undefined, replayEnd);
+        }
       } catch (err) {
         // The tab can legitimately disappear while we are attaching to it
         // (open then immediately close); anything else is worth showing.
@@ -578,6 +705,9 @@ export function useTabManager(): TabManagerState {
         }
       } finally {
         live = true;
+        if (!decided && handlers.current.get(tabId) === subscription) {
+          onDecision?.(false);
+        }
       }
 
       for (const { chunk, seq, done } of queued) {
@@ -587,14 +717,15 @@ export function useTabManager(): TabManagerState {
           // before it (the replay and any live chunks already drained).
           handler(chunk, false, done);
         } else if (seq >= replayEnd) {
-          handler(chunk);
+          handler(chunk, false, done, seq + chunk.length);
         } else if (seq + chunk.length > replayEnd) {
           // Straddles the boundary: the replay already showed the head.
-          handler(chunk.subarray(replayEnd - seq));
+          handler(chunk.subarray(replayEnd - seq), false, done, seq + chunk.length);
         }
         // Else the replay covered the whole chunk; drop it.
       }
       queued.length = 0;
+      return { replayEnd, usedResume };
     },
     [outputReady]
   );
@@ -638,29 +769,34 @@ export function useTabManager(): TabManagerState {
     const events = timelinesRef.current[tabId] ?? [];
     const ev = events.find((e) => e.id === eventId);
     let line: number;
-    if (ev?.historical) {
+    if (!ev) return;
+    if (ev.historical) {
       // Restored-session history rows have no marker: the scrollback they
       // belonged to died with the previous run. The resumed TUI repaints the
-      // transcript, so locate the prompt entry in the buffer at click time.
-      const located = locateHistoricalPromptLine(term, ev, events);
+      // transcript, so locate the entry in the buffer at click time.
+      const located = locateEventLine(term, ev, events);
       if (located === null) return;
       line = located;
     } else {
-      const markerMap = markers.current.get(tabId);
-      const marker = markerMap?.get(eventId);
-      // A trimmed line has no valid position anymore: no-op (the UI grays the
-      // event out via staleEvents, but double-guard here).
-      if (!marker || marker.isDisposed) return;
-
-      // Markers are registered when the event's OSC arrives, but ink can
-      // rewrite the anchored line afterwards: a prompt queued mid-turn fires
-      // its OSC at queue time, anchoring on the transient queue display (the
-      // real transcript entry is committed only when the previous turn stops,
-      // arbitrarily later). By click time everything has settled, so relocate
-      // here: a turn-start jumps to where its prompt text actually lives.
-      line = marker.line;
-      if (ev?.kind === 'turn-start') {
-        line = relocatePromptLine(term, marker.line, ev.msg) ?? line;
+      const marker = markers.current.get(tabId)?.get(eventId);
+      if (marker && !marker.isDisposed) {
+        // Markers are registered when the event's OSC arrives, but ink can
+        // rewrite the anchored line afterwards: a prompt queued mid-turn fires
+        // its OSC at queue time, anchoring on the transient queue display (the
+        // real transcript entry is committed only when the previous turn stops,
+        // arbitrarily later). By click time everything has settled, so relocate
+        // here: a turn-start jumps to where its prompt text actually lives.
+        line = marker.line;
+        if (ev.kind === 'turn-start') {
+          line = relocatePromptLine(term, marker.line, ev.msg) ?? line;
+        }
+      } else {
+        // The marker is gone (trimmed scrollback or a replay-rebuilt buffer):
+        // fall back to locating the event's text in the terminal buffer. If
+        // the text is gone too, there is nothing to jump to — no-op.
+        const located = locateEventLine(term, ev, events);
+        if (located === null) return;
+        line = located;
       }
     }
     // Center the target line in the viewport when the buffer allows, so the
@@ -746,6 +882,61 @@ export function useTabManager(): TabManagerState {
         if (disposed) return;
         const snapshot = loaded.map(toTab);
         const known = new Set(snapshot.map((tab) => tab.id));
+        // Restore persisted timelines for tabs that still exist; drop entries
+        // left behind by tabs that have since closed (or by a previous app
+        // run, in case sessionStorage survived).
+        const persisted = loadAllPersistedTimelines();
+        prunePersistedTimelines(known);
+        pruneTermSnapshots(known);
+        const restoredTimelines: Record<string, TimelineEvent[]> = {};
+        for (const tab of snapshot) {
+          const saved = persisted[tab.id];
+          if (!saved || saved.events.length === 0) continue;
+          restoredTimelines[tab.id] = saved.events;
+          const offsets = new Map<number, number>();
+          for (const [key, offset] of Object.entries(saved.lines)) {
+            const id = Number(key);
+            if (Number.isInteger(id) && id > 0 && Number.isFinite(offset)) {
+              offsets.set(id, offset);
+            }
+          }
+          if (offsets.size > 0) restoredOffsets.current.set(tab.id, offsets);
+          else restoredOffsets.current.delete(tab.id);
+          subscribeRestoredMarkers(tab.id);
+          // Seed the tracker from the restored state so the next payload does
+          // not re-emit the last answer/turn or reuse an id.
+          let maxId = 0;
+          let lastAnswer: TabAnswer | null = null;
+          for (const ev of saved.events) {
+            if (ev.id > maxId) maxId = ev.id;
+            if (ev.kind === 'answer') lastAnswer = { msg: ev.msg ?? '', at: ev.at };
+          }
+          trackers.current.set(
+            tab.id,
+            new TimelineTracker({ status: tab.status, answer: lastAnswer }, maxId + 1)
+          );
+        }
+        if (Object.keys(restoredTimelines).length > 0) {
+          setTimelines((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const [tabId, events] of Object.entries(restoredTimelines)) {
+              const existing = next[tabId] ?? [];
+              if (existing.length === 0) {
+                next[tabId] = events;
+                changed = true;
+                continue;
+              }
+              const seen = new Set(existing.map((e) => e.id));
+              const missing = events.filter((e) => !seen.has(e.id));
+              if (missing.length > 0) {
+                next[tabId] = [...missing, ...existing];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
         setTabs((prev) => [
           ...snapshot,
           // A tab created while this snapshot was in flight must not disappear
@@ -865,14 +1056,9 @@ export function useTabManager(): TabManagerState {
         const term = getTerm(tabId);
         const sink = handlers.current.get(tabId);
         for (const ev of newEvents) {
-          const key = `${tabId}:${ev.id}`;
-          // No terminal mounted yet (mid-attach): record the event anyway,
-          // but gray it out — there is no terminal line to jump to, so it
-          // must not present itself as navigable.
-          if (!term || !sink) {
-            setStaleEvents((prev) => new Set(prev).add(key));
-            continue;
-          }
+          // No terminal mounted yet (mid-attach): record the event anyway;
+          // navigation can still locate its text in the buffer at click time.
+          if (!term || !sink) continue;
           // The backend emits this event *after* the output bytes preceding
           // its OSC sequence, but xterm parses writes asynchronously: reading
           // the cursor now would see a stale line. Queue an empty fence write
@@ -891,22 +1077,12 @@ export function useTabManager(): TabManagerState {
             let offset = 0;
             if (ev.kind === 'turn-start') offset = turnStartOffset(term, ev.msg) ?? 0;
             const marker = term.registerMarker(offset);
-            if (!marker) {
-              setStaleEvents((prev) => new Set(prev).add(key));
-              return;
-            }
+            if (!marker) return;
             markerMap.set(ev.id, marker);
-            const bind = (m: IMarker) =>
-              m.onDispose(() => {
-                // Skip when the dispose was cleanup we initiated ourselves
-                // (tab closed, event dropped by the cap): the map entry is
-                // already gone in those cases, and the event is either no
-                // longer rendered or still navigable.
-                if (markers.current.get(tabId) !== markerMap) return;
-                if (markerMap.get(ev.id) !== m) return;
-                setStaleEvents((prev) => new Set(prev).add(key));
-              });
-            bind(marker);
+            // Record the freshly bound offset once React has committed the
+            // matching event (the state effect also persists, but the fence
+            // can land after that render).
+            window.setTimeout(() => persistTimelinesNow(), 0);
             // The anchor can still end up stranded: ink may rewrite the line
             // afterwards (the OSC beating the commit repaint, or a queued
             // prompt's transient box display consumed at stop time).
@@ -1053,11 +1229,20 @@ export function useTabManager(): TabManagerState {
     return () => {
       disposed = true;
       unlistenOutput?.();
+      for (const unsub of readyUnsubs.current.values()) unsub();
+      readyUnsubs.current.clear();
       // Unsubscribing races with `listen()` resolving: hand each promise to the
       // cleanup so the listener is removed as soon as it exists.
       listeners.forEach((promise) => promise.then((fn) => fn()));
     };
-  }, [abandonTab, maybeResume, outputReady, upsertTab]);
+  }, [
+    abandonTab,
+    maybeResume,
+    outputReady,
+    persistTimelinesNow,
+    subscribeRestoredMarkers,
+    upsertTab,
+  ]);
 
   return {
     tabs,
@@ -1082,7 +1267,6 @@ export function useTabManager(): TabManagerState {
     inputStripEnabled,
     inputStripFocusNonce,
     timelines,
-    staleEvents,
     navigateToEvent,
   };
 }
@@ -1171,14 +1355,14 @@ function relocatePromptLine(
 }
 
 /**
- * Click-time location for a historical prompt row (no marker: restored tabs
- * load history before the resumed TUI has repainted, so the target only
- * exists in the buffer by the time the user clicks). Scans prompt-entry
- * lines for the message text. Duplicate prompts are aligned from the newest
+ * Click-time text location for an event without a live marker: historical
+ * rows (their scrollback died with the previous run), replay-rebuilt buffers,
+ * and markers trimmed out of the scrollback. Turn-starts scan prompt-entry
+ * lines; answers scan every line. Duplicate labels are aligned from the newest
  * occurrence — the same order the timeline displays — so older occurrences
  * trimmed from the scrollback never shift the newer rows.
  */
-function locateHistoricalPromptLine(
+function locateEventLine(
   term: XTerm,
   ev: TimelineEvent,
   events: TimelineEvent[]
@@ -1186,22 +1370,24 @@ function locateHistoricalPromptLine(
   const needle = promptProbe(ev.msg);
   if (!needle) return null;
   const buffer = term.buffer.active;
+  const promptOnly = ev.kind === 'turn-start';
   const hits: number[] = [];
   for (let i = 0; i < buffer.length; i++) {
     const text = buffer.getLine(i)?.translateToString(true);
-    if (!text || !isPromptEntryLine(text)) continue;
+    if (!text) continue;
+    if (promptOnly && !isPromptEntryLine(text)) continue;
     if (promptLineMatches(text, needle.probe, needle.whole)) hits.push(i);
   }
   if (hits.length === 0) return null;
   if (hits.length === 1) return hits[0] ?? null;
-  const samePrompt = displayOrder(events).filter((candidate) => {
-    if (candidate.kind !== 'turn-start') return false;
+  const sameEvent = displayOrder(events).filter((candidate) => {
+    if (candidate.kind !== ev.kind) return false;
     const other = promptProbe(candidate.msg);
     return other?.probe === needle.probe && other.whole === needle.whole;
   });
-  const index = samePrompt.findIndex((candidate) => candidate.id === ev.id);
+  const index = sameEvent.findIndex((candidate) => candidate.id === ev.id);
   if (index < 0) return hits[hits.length - 1] ?? null;
-  const fromEnd = samePrompt.length - 1 - index;
+  const fromEnd = sameEvent.length - 1 - index;
   return hits[hits.length - 1 - fromEnd] ?? null;
 }
 

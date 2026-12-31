@@ -61,8 +61,15 @@ export const MAX_TIMELINE_EVENTS = 500;
  * execution time (`stampQueuedStarts`).
  */
 export class TimelineTracker {
-  private prev: StatusSnapshot = { status: null, answer: null };
-  private nextId = 1;
+  private prev: StatusSnapshot;
+  private nextId: number;
+
+  /** Seed from a restored timeline so the next payload neither re-emits the
+   *  last known answer/turn nor reuses an id that is already persisted. */
+  constructor(prev: StatusSnapshot = { status: null, answer: null }, nextId = 1) {
+    this.prev = prev;
+    this.nextId = nextId;
+  }
 
   /** Feed one payload's snapshot; returns the newly detected events (oldest first). */
   push(snapshot: StatusSnapshot): TimelineEvent[] {
@@ -159,8 +166,8 @@ export function displayOrder(events: TimelineEvent[]): TimelineEvent[] {
 /**
  * Transcript prompts as timeline rows. Ids are negative so they can never
  * collide with the tracker's positive ids in the same per-tab array
- * (markers and stale keys key on positive ids; historical rows navigate by
- * locating their prompt text in the terminal buffer). Arrival order puts
+ * (markers key on positive ids; historical rows navigate by locating their
+ * prompt text in the terminal buffer). Arrival order puts
  * history first; `displayOrder` sorts by timestamp anyway.
  */
 export function historyEvents(prompts: HistoryPrompt[]): TimelineEvent[] {

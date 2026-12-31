@@ -68,7 +68,6 @@ function App() {
     inputStripEnabled,
     inputStripFocusNonce,
     timelines,
-    staleEvents,
     navigateToEvent,
   } = useTabManager();
 
@@ -197,12 +196,8 @@ function App() {
     [switchTab]
   );
 
-  // Stable callbacks keep TimelinePanel/TimelineRow memoization effective
+  // Stable callback keeps TimelinePanel/TimelineRow memoization effective
   // while typing or streaming output.
-  const isEventStale = useCallback(
-    (eventId: number) => activeTabId !== null && staleEvents.has(`${activeTabId}:${eventId}`),
-    [activeTabId, staleEvents]
-  );
   const navigateEvent = useCallback(
     (eventId: number) => {
       if (activeTabId) navigateToEvent(activeTabId, eventId);
@@ -288,7 +283,6 @@ function App() {
         width={timelineWidth}
         tabId={activeTabId}
         events={activeTabId ? timelines[activeTabId] ?? NO_EVENTS : NO_EVENTS}
-        isStale={isEventStale}
         onNavigate={navigateEvent}
       />
       <UpdatePill />

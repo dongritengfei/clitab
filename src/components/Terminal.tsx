@@ -2,8 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Terminal as XTerm, type IMarker } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { SerializeAddon } from '@xterm/addon-serialize';
 import '@xterm/xterm/css/xterm.css';
-import { registerTerm, unregisterTerm } from '../lib/termRegistry';
+import { notifyTermReady, registerTerm, unregisterTerm } from '../lib/termRegistry';
+import {
+  loadTermSnapshot,
+  MAX_SNAPSHOT_DATA,
+  saveTermSnapshot,
+} from '../lib/termSnapshot';
 import { attachSmartCopy } from '../lib/termCopy';
 import { createTerminalLinkProvider } from '../lib/termLinks';
 import {
@@ -51,8 +57,15 @@ interface TerminalProps {
    * everything queued before it. */
   attach: (
     tabId: string,
-    write: (chunk: Uint8Array, isReplay?: boolean, done?: () => void) => void
-  ) => Promise<void>;
+    write: (
+      chunk: Uint8Array,
+      isReplay?: boolean,
+      done?: () => void,
+      endSeq?: number
+    ) => void,
+    resumeFrom?: number,
+    onDecision?: (usedResume: boolean) => void
+  ) => Promise<{ replayEnd: number; usedResume: boolean }>;
   detach: (tabId: string) => void;
   onInput: (tabId: string, data: Uint8Array) => void;
   onResize: (tabId: string, rows: number, cols: number) => void;
@@ -165,6 +178,10 @@ const REPAINT_MAX_WAIT_MS = 5000;
 const REPAINT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 /** Idle time after a restored repaint before re-attaching at the very bottom. */
 const REPAINT_SETTLE_MS = 800;
+/** How long the terminal must be quiet before serializing a reload snapshot. */
+const SNAPSHOT_IDLE_MS = 400;
+/** Scrollback rows kept when the full serialized snapshot is too large. */
+const SNAPSHOT_FALLBACK_ROWS = 400;
 
 /** Cursor-ups in a replay above which the producer is a repaint-style TUI.
     Plain shell output emits essentially none; ink/Claude Code emits one per
@@ -358,7 +375,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     let lastFitAt = 0;
     let fitRestoreEpoch = 0;
     let repaintAnchor: ContentAnchor | null = null;
-    let repaintQueue: Array<Uint8Array | (() => void)> = [];
+    let repaintQueue: Array<{ chunk: Uint8Array; endSeq: number } | (() => void)> = [];
     let repaintBufferedBytes = 0;
     let repaintTimer: number | undefined;
     let repaintDeadline = 0;
@@ -366,6 +383,14 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     let repaintDetachedHold = false;
     let repaintSettleTimer: number | undefined;
     let scrollbackClearTail = new Uint8Array(0);
+    const snapshot = loadTermSnapshot(tabId);
+    let parsedSeq = snapshot?.seq ?? 0;
+    let pendingWrites = 0;
+    let snapshotTimer: number | undefined;
+    let snapshotEligible = false;
+    let snapshotActive = snapshot !== null;
+    let restoringSnapshot = snapshot !== null;
+    let readyNotified = false;
     const clearHiddenFitTimer = () => {
       if (hiddenFitTimerRef.current !== undefined) {
         window.clearTimeout(hiddenFitTimerRef.current);
@@ -389,6 +414,9 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // interrupts re-attach explicitly (SUBMIT_OR_INTERRUPT in the send path).
       scrollOnUserInput: false,
       theme: TERM_THEME,
+      // Restore the pre-reload grid size before xterm's own fit can reflow
+      // the snapshot; fit runs once the serialized state has parsed.
+      ...(snapshot ? { cols: snapshot.cols, rows: snapshot.rows } : {}),
       // OSC 8 hyperlinks; the backend routes http(s) to the browser and file
       // paths to the default application (and rejects other schemes).
       linkHandler: {
@@ -405,6 +433,66 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     const linkProvider = term.registerLinkProvider(
       createTerminalLinkProvider(term, (text) => openTerminalLink(text))
     );
+    const serializeAddon = new SerializeAddon();
+    term.loadAddon(serializeAddon);
+
+    const scheduleSnapshot = () => {
+      if (disposed || snapshotTimer !== undefined) return;
+      snapshotTimer = window.setTimeout(() => {
+        snapshotTimer = undefined;
+        if (disposed) return;
+        // Never serialize mid-write: `seq` must describe exactly the stream
+        // position whose bytes are reflected in the parsed buffer.
+        if (pendingWrites > 0 || restoringSnapshot) {
+          scheduleSnapshot();
+          return;
+        }
+        persistSnapshot();
+      }, SNAPSHOT_IDLE_MS);
+    };
+
+    const persistSnapshot = () => {
+      if (disposed || !snapshotEligible || pendingWrites > 0 || restoringSnapshot) return;
+      const base = { seq: parsedSeq, cols: term.cols, rows: term.rows };
+      let data = serializeAddon.serialize();
+      if (data.length > MAX_SNAPSHOT_DATA) {
+        data = serializeAddon.serialize({ scrollback: SNAPSHOT_FALLBACK_ROWS });
+      }
+      if (data.length > MAX_SNAPSHOT_DATA) {
+        data = serializeAddon.serialize({ scrollback: 0 });
+      }
+      if (!data) return;
+      if (saveTermSnapshot(tabId, { ...base, data })) return;
+      // Quota exceeded: the visible screen alone still restores the cursor
+      // position and the TUI's current frame.
+      data = serializeAddon.serialize({ scrollback: 0 });
+      if (data) saveTermSnapshot(tabId, { ...base, data });
+    };
+
+    const writeTerm = (
+      data: string | Uint8Array,
+      endSeq: number | undefined,
+      after?: () => void
+    ) => {
+      pendingWrites++;
+      term.write(data, () => {
+        pendingWrites--;
+        if (endSeq !== undefined) parsedSeq = endSeq;
+        after?.();
+        if (!disposed && snapshotEligible) scheduleSnapshot();
+      });
+    };
+
+    const notifyReady = (restored: boolean) => {
+      if (readyNotified || disposed) return;
+      readyNotified = true;
+      notifyTermReady(tabId, term, restored);
+      if (snapshotEligible) scheduleSnapshot();
+    };
+
+    const onPageHide = () => persistSnapshot();
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
 
     // No WebGL renderer, on purpose. Every tab keeps its terminal mounted (hidden
     // ones use `visibility: hidden` so they stay measurable), so one GL context
@@ -683,7 +771,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         invalidateFitRestore();
       }
 
-      type Segment = { chunks: Uint8Array[]; fences: Array<() => void> };
+      type Segment = { chunks: Uint8Array[]; fences: Array<() => void>; endSeq?: number };
       const segments: Segment[] = [];
       let current: Segment = { chunks: [], fences: [] };
       for (const item of items) {
@@ -694,7 +782,10 @@ const TerminalImpl: React.FC<TerminalProps> = ({
             segments.push(current);
             current = { chunks: [], fences: [] };
           }
-          if (item.byteLength > 0) current.chunks.push(item);
+          if (item.chunk.byteLength > 0) {
+            current.chunks.push(item.chunk);
+            current.endSeq = item.endSeq;
+          }
         }
       }
       if (current.chunks.length > 0 || current.fences.length > 0) segments.push(current);
@@ -787,7 +878,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
           data.set(chunk, offset);
           offset += chunk.byteLength;
         }
-        term.write(data, () => {
+        writeTerm(data, segment.endSeq, () => {
           if (disposed) return;
           for (const fence of segment.fences) fence();
           writeNext();
@@ -797,9 +888,9 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       return true;
     }
 
-    function queueRepaintChunk(chunk: Uint8Array, done?: () => void) {
+    function queueRepaintChunk(chunk: Uint8Array, endSeq: number, done?: () => void) {
       if (chunk.byteLength > 0) {
-        repaintQueue.push(chunk);
+        repaintQueue.push({ chunk, endSeq });
         repaintBufferedBytes += chunk.byteLength;
         syncFollow(true);
       }
@@ -999,6 +1090,9 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     container.addEventListener('keydown', onUserScrollKeyDown, { capture: true });
 
     const fit = () => {
+      // While the snapshot write is still queued, resizing would reflow an
+      // empty (or half-restored) buffer; the restore callback fits instead.
+      if (restoringSnapshot) return;
       // A hidden container reports 0x0; fitting it would shrink the PTY and
       // leave the shell wrapping lines for a size nobody can see.
       if (container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) return;
@@ -1119,7 +1213,6 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     };
     const observer = new ResizeObserver(onResize);
     observer.observe(container);
-    fit();
 
     // Live chunks feed the strip mirror too (when one exists or is being
     // created); replay chunks never do — a mirror snapshots the primary's
@@ -1132,71 +1225,140 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     };
 
     // Replay whatever the PTY produced before we were listening, then stream.
-    // How the replay is used depends on what it contains (see classifyReplay):
-    // plain output reconstructs the screen as-is; a repaint-style TUI ring is
-    // executed for its scrollback (the recent conversation stays browsable)
-    // and the misaligned visible screen is then cleared with home + ED2,
-    // which leaves the scrollback untouched — the TUI's next repaint (spinner
-    // tick, keypress, window resize) lands on the empty screen, where its
+    // When a pre-reload snapshot was restored, the backend only sends the
+    // tail after the snapshot's stream position and it is applied as ordinary
+    // continuation output. Otherwise the full ring replays and its shape
+    // decides how it may be used (see classifyReplay): plain output
+    // reconstructs the screen as-is; a repaint-style TUI ring is executed for
+    // its scrollback (the recent conversation stays browsable) and the
+    // misaligned visible screen is then cleared with home + ED2, which leaves
+    // the scrollback untouched — the TUI's next repaint (spinner tick,
+    // keypress, window resize) lands on the empty screen, where its
     // cursor-relative moves clamp to the top and resync; an alt-screen ring
     // is dropped entirely and the app repaints itself.
-    void callbacks.current
-      .attach(tabId, (chunk, isReplay, done) => {
-        if (disposed) return;
-        if (!isReplay) {
-          // Live chunks and fences; xterm runs the callback after this write
-          // and everything queued before it has been parsed. Follow state and
-          // strip visibility piggyback on the same ordering guarantee: buffer
-          // transitions (alt-screen entry/exit, scrollback trims) are settled.
-          const clearsScrollback = scanForScrollbackClear(chunk);
-          if (repaintAnchor) {
-            queueRepaintChunk(chunk, done);
-            return;
-          }
-          if (clearsScrollback) {
-            const before = term.buffer.active;
-            if (before.type !== 'alternate') {
-              if (before.viewportY + term.rows < before.length) {
-                if (performance.now() - lastFitAt <= REPAINT_RESIZE_WINDOW_MS) {
-                  const anchor = captureContentAnchor(before, before.viewportY, term.rows);
-                  if (anchor) {
-                    startRepaintRestore(anchor);
-                    queueRepaintChunk(chunk, done);
-                    return;
+    const startAttach = (resumeFrom?: number) => {
+      void callbacks.current
+        .attach(tabId, (chunk, isReplay, done, endSeq) => {
+          if (disposed) return;
+          if (!isReplay) {
+            // Live chunks, fences, and the post-snapshot replay tail; xterm
+            // runs the callback after this write and everything queued before
+            // it has been parsed. Follow state and strip visibility piggyback
+            // on the same ordering guarantee: buffer transitions (alt-screen
+            // entry/exit, scrollback trims) are settled.
+            const seqEnd = endSeq ?? parsedSeq + chunk.byteLength;
+            const clearsScrollback = scanForScrollbackClear(chunk);
+            if (repaintAnchor) {
+              queueRepaintChunk(chunk, seqEnd, done);
+              return;
+            }
+            if (clearsScrollback) {
+              const before = term.buffer.active;
+              if (before.type !== 'alternate') {
+                if (before.viewportY + term.rows < before.length) {
+                  if (performance.now() - lastFitAt <= REPAINT_RESIZE_WINDOW_MS) {
+                    const anchor = captureContentAnchor(before, before.viewportY, term.rows);
+                    if (anchor) {
+                      startRepaintRestore(anchor);
+                      queueRepaintChunk(chunk, seqEnd, done);
+                      return;
+                    }
                   }
+                } else {
+                  holdFollowingThroughClear();
                 }
-              } else {
-                holdFollowingThroughClear();
               }
             }
+            writeTerm(chunk, seqEnd, () => {
+              done?.();
+              flushEviction();
+              syncFollow(chunk.byteLength > 0);
+              evaluateStripRef.current();
+              if (repaintDetachedHold) scheduleRepaintSettle();
+            });
+            feedStrip(chunk);
+            return;
           }
-          term.write(chunk, () => {
-            done?.();
-            flushEviction();
-            syncFollow(chunk.byteLength > 0);
-            evaluateStripRef.current();
-            if (repaintDetachedHold) scheduleRepaintSettle();
-          });
-          feedStrip(chunk);
-          return;
-        }
-        switch (classifyReplay(chunk)) {
-          case 'alt-screen':
-            return;
-          case 'redraw':
-            term.write(chunk);
-            // Home + ED2: clear the visible screen, keep the replayed
-            // history in the scrollback.
-            term.write('\x1b[H\x1b[2J', () => evaluateStripRef.current());
-            return;
-          case 'plain':
-            term.write(chunk, () => evaluateStripRef.current());
-            return;
-        }
+          // The snapshot's seq no longer overlaps the replay ring (or no
+          // snapshot existed): fall back to rebuilding from the ring alone.
+          if (snapshotActive) {
+            snapshotActive = false;
+            restoringSnapshot = false;
+            term.reset();
+            parsedSeq = 0;
+          }
+          snapshotEligible = true;
+          const replayEnd = endSeq ?? parsedSeq + chunk.byteLength;
+          switch (classifyReplay(chunk)) {
+            case 'alt-screen':
+              parsedSeq = replayEnd;
+              notifyReady(false);
+              return;
+            case 'redraw':
+              term.write(chunk);
+              // Home + ED2: clear the visible screen, keep the replayed
+              // history in the scrollback.
+              writeTerm('\x1b[H\x1b[2J', replayEnd, () => {
+                evaluateStripRef.current();
+                notifyReady(false);
+              });
+              return;
+            case 'plain':
+              writeTerm(chunk, replayEnd, () => {
+                evaluateStripRef.current();
+                notifyReady(false);
+              });
+              return;
+          }
+        }, resumeFrom, (usedResume) => {
+          if (disposed) return;
+          // Snapshot markers must bind before the post-snapshot tail is
+          // written (the tail may scroll/trim lines); a fallback replay
+          // leaves them unbound so navigation locates by text instead.
+          notifyReady(usedResume);
+        })
+        .then((result) => {
+          if (disposed) return;
+          if (!readyNotified) {
+            // An empty/error stream replays nothing, so no handler call to
+            // settle on.
+            snapshotActive = false;
+            restoringSnapshot = false;
+            parsedSeq = Math.max(parsedSeq, result?.replayEnd ?? 0);
+            snapshotEligible = true;
+            notifyReady(false);
+          } else if (result?.usedResume && result.replayEnd > parsedSeq) {
+            parsedSeq = result.replayEnd;
+          }
+        });
+    };
+
+    if (snapshot) {
+      // Write the serialized buffer before fitting or attaching so the first
+      // post-reload output lands on the exact screen the user left behind.
+      pendingWrites++;
+      term.write(snapshot.data, () => {
+        pendingWrites--;
+        if (disposed) return;
+        parsedSeq = snapshot.seq;
+        restoringSnapshot = false;
+        fit();
+        snapshotEligible = true;
+        startAttach(snapshot.seq);
       });
+    } else {
+      fit();
+      startAttach();
+    }
 
     return () => {
       disposed = true;
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      if (snapshotTimer !== undefined) {
+        window.clearTimeout(snapshotTimer);
+        snapshotTimer = undefined;
+      }
       window.clearTimeout(resizeTimer);
       clearHiddenFitTimer();
       if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);

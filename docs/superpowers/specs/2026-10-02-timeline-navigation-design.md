@@ -19,7 +19,7 @@
 - **粒度**:只记关键事件(prompt / notify / stop);工具调用(PreToolUse)
   不上时间轴。"stop"与"完成"是同一事件(Stop 钩子)。
 - **展示**:常驻右侧面板(非可切换、非悬浮)。
-- **存储**:仅渲染端。webview 重载后时间轴清空(生产中重载罕见,接受)。
+- **存储**:仅渲染端,但持久化到 sessionStorage 以跨 webview 重载恢复(事件与相对光标行的 marker 偏移;详见 `lib/timelineStore.ts`)。
 - **导航**:滚动 + 短暂高亮;焦点留在面板,支持连续跳转。
 - **绑定机制**:xterm Marker(方案 A)。事件到达时 `registerMarker(0)`
   在当前光标行打标记;marker 自动跟随 scrollback 裁剪,行被淘汰时
@@ -119,9 +119,9 @@ tab 内唯一;非序列化数据,不进 React state——事件列表进 state,m
 | 场景 | 行为 |
 |---|---|
 | tab 关闭 | 丢弃该 tab 的事件列表与全部 marker(marker 随 term.dispose 自动失效) |
-| webview 重载 | 时间轴清空(replay ring 重建的缓冲区行号无意义,不尝试恢复) |
+| webview 重载 | 从 sessionStorage 恢复事件;终端快照恢复成功时按相对光标行偏移重绑 marker,回退到 replay 重建时 click 按文本回退定位 |
 | 钩子未安装 | 面板恒为空状态,不影响任何现有功能 |
-| `tab-status` 早于终端挂载 | 事件记录、无 marker、置灰 |
+| `tab-status` 早于终端挂载 | 事件记录、无 marker,点击时按文本回退定位 |
 | 连续快速点击多个事件 | 每次点击先清理上一个 decoration/定时器再建新的 |
 
 ## 第 6 节:测试与文档

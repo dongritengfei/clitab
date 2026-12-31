@@ -269,7 +269,20 @@ impl TabManager {
         // relaunches the plain binary (`resume_line`'s tiers). The renderer's
         // history load still needs a binding, hence the separate flag.
         let resumable = snapshot.agent_running;
-        let restored_session = resumable && snapshot.session.is_some();
+        // Unbound tab that is still alive (session predates the binding
+        // hooks): recover only a transcript created by that launch. An
+        // exited agent has `agent_running=false` and is never resumed;
+        // without a launch timestamp the tab falls back to a plain relaunch
+        // rather than guessing an older, already-closed session.
+        let session = Self::restore_binding(
+            snapshot.session,
+            resumable,
+            snapshot.agent,
+            snapshot.agent_started_at,
+            &cwd,
+            crate::history::recover_binding,
+        );
+        let restored_session = resumable && session.is_some();
         let keep_program_title = snapshot.has_program_title && resumable;
         let title = if keep_program_title { snapshot.title } else { cwd.clone() };
 
@@ -285,12 +298,13 @@ impl TabManager {
             turn_start: None,
             prompt_queue: Default::default(),
             last_stop_ms: None,
-            session: snapshot.session,
+            session,
             // Restore does not claim the agent is running — it is not, yet.
             // The resume injection (`begin_resume`) sets the flag.
             agent_running: false,
             last_agent: snapshot.agent,
             last_agent_args: snapshot.agent_args,
+            agent_started_at: snapshot.agent_started_at,
             resume_pending: resumable,
             restored_session,
         };
@@ -301,6 +315,27 @@ impl TabManager {
         // previous run's directories, they are not a fresh user choice —
         // the last-cwd file already reflects the last real one.
         Ok(record)
+    }
+
+    /// Pick the restored tab's binding. A resumable tab keeps its recorded
+    /// session; an alive but unbound tab may recover one from a transcript
+    /// created around its launch timestamp. Exited tabs (`resumable=false`)
+    /// and legacy snapshots without a launch timestamp never run recovery.
+    fn restore_binding(
+        session: Option<SessionBinding>,
+        resumable: bool,
+        last_agent: Option<AgentKind>,
+        agent_started_at: Option<u64>,
+        cwd: &str,
+        recover: impl FnOnce(AgentKind, &str, u64) -> Option<SessionBinding>,
+    ) -> Option<SessionBinding> {
+        if !resumable || session.is_some() {
+            return session;
+        }
+        let (Some(agent), Some(started_at)) = (last_agent, agent_started_at) else {
+            return None;
+        };
+        recover(agent, cwd, started_at)
     }
 
     /// The line `resume_tab` injects, or `None` when the tab should stay a
@@ -535,6 +570,76 @@ mod tests {
     #[test]
     fn resume_line_without_any_agent_is_none() {
         assert_eq!(TabManager::resume_line(None, false, None, &[]), None);
+    }
+
+    /// A closed session must never be resurrected: exited tabs (not
+    /// resumable) and legacy snapshots without a launch timestamp skip
+    /// transcript recovery entirely.
+    #[test]
+    fn restore_binding_never_recovers_closed_or_legacy_tabs() {
+        let b = binding(AgentKind::Qoder, "s-1");
+        let no_recover = |_: AgentKind, _: &str, _: u64| -> Option<SessionBinding> {
+            panic!("recovery must not run for a closed or legacy tab")
+        };
+        assert_eq!(
+            TabManager::restore_binding(
+                Some(b.clone()),
+                false,
+                Some(AgentKind::Qoder),
+                Some(1_000),
+                "/p",
+                no_recover,
+            ),
+            Some(b.clone())
+        );
+        assert_eq!(
+            TabManager::restore_binding(
+                None,
+                false,
+                Some(AgentKind::Qoder),
+                Some(1_000),
+                "/p",
+                no_recover,
+            ),
+            None
+        );
+        assert_eq!(
+            TabManager::restore_binding(
+                None,
+                true,
+                Some(AgentKind::Qoder),
+                None,
+                "/p",
+                no_recover,
+            ),
+            None
+        );
+        assert_eq!(
+            TabManager::restore_binding(
+                Some(b.clone()),
+                true,
+                Some(AgentKind::Qoder),
+                Some(1_000),
+                "/p",
+                no_recover,
+            ),
+            Some(b)
+        );
+        let recovered = TabManager::restore_binding(
+            None,
+            true,
+            Some(AgentKind::Qoder),
+            Some(1_234),
+            "/p",
+            |agent, cwd, started_at| {
+                assert_eq!(agent, AgentKind::Qoder);
+                assert_eq!(cwd, "/p");
+                assert_eq!(started_at, 1_234);
+                Some(binding(agent, "s-2"))
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.sid, "s-2");
     }
 
     #[test]

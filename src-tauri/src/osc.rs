@@ -373,9 +373,10 @@ fn parse_launch_args(raw: &str) -> Vec<String> {
     if has_token {
         args.push(cur);
     }
-    let args = without_resume_flags(&args);
     // Bound what gets persisted and replayed: an accidental paste must not
-    // bloat the snapshot or the injected resume line.
+    // bloat the snapshot or the injected resume line. Resume flags stay in
+    // the raw args here so a hand-typed `--resume <sid>` can bind its
+    // session; `agent_started` strips them before snapshotting the args.
     if !launch_args_within_budget(&args) {
         return Vec::new();
     }
@@ -626,21 +627,29 @@ mod tests {
                 ]
             }]
         );
-        // clitab's own resume injection is not a user launch flag: strip the
-        // existing session id so restore cannot duplicate `--resume`.
+        // Resume flags survive parsing so a hand-typed `--resume <sid>`
+        // binds the session before the next prompt; persistence strips them
+        // from `last_agent_args` so restore cannot replay a duplicate.
         let events =
             parser.parse(b"\x1b]9;qoder-start --resume old-sid --yolo\x1b\\");
         assert_eq!(
             events,
             vec![OscEvent::AgentStart {
                 agent: "qoder".into(),
-                args: vec!["--yolo".into()]
+                args: vec!["--resume".into(), "old-sid".into(), "--yolo".into()]
             }]
         );
         let events = parser.parse(b"\x1b]9;qoder-start --resume=old-sid -r old2\x1b\\");
         assert_eq!(
             events,
-            vec![OscEvent::AgentStart { agent: "qoder".into(), args: Vec::new() }]
+            vec![OscEvent::AgentStart {
+                agent: "qoder".into(),
+                args: vec![
+                    "--resume=old-sid".into(),
+                    "-r".into(),
+                    "old2".into(),
+                ]
+            }]
         );
     }
 

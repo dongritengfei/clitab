@@ -27,12 +27,22 @@ export interface TabAnswer {
   at: number;
 }
 
-/** A historical user prompt from a resumed session's transcript. Mirrors
+/** A historical timeline row from a session transcript. Mirrors
  *  `HistoryPrompt` in `src-tauri/src/history.rs`. */
 export interface HistoryPrompt {
   /** Epoch ms from the transcript's own record timestamp. */
   at: number;
   msg: string;
+  /** The user's submitted prompt, or their AskUserQuestion answer (same
+   *  text shape the live answer hook produces). */
+  kind: 'prompt' | 'answer';
+}
+
+/** What `session_history` returns. Mirrors `SessionHistory` in Rust. */
+export interface SessionHistory {
+  /** The binding's session id; empty when the tab has no binding. */
+  sid: string;
+  prompts: HistoryPrompt[];
 }
 
 /** A tab as the renderer holds it: the backend's `TabResponse` plus the
@@ -105,6 +115,14 @@ export interface TabFlashPayload {
  */
 export interface PromptReadyPayload {
   tab_id: string;
+}
+
+/** Emitted when a tab's session binding genuinely changes (first prompt of
+ *  a session, a manual `--resume <sid>` launch, or an in-TUI `/resume`):
+ *  the cue to load that session's transcript history. */
+export interface SessionBoundPayload {
+  tab_id: string;
+  sid: string;
 }
 
 /** Full replacement state for one tab's protocol fields. */

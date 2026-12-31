@@ -41,8 +41,11 @@ export interface StatusSnapshot {
   answer: TabAnswer | null;
 }
 
-/** Per-tab event cap; the oldest events are dropped beyond this. */
-export const MAX_TIMELINE_EVENTS = 500;
+/** Per-tab event cap: historical rows (up to `HISTORY_CAP` = 2000 in
+ *  `src-tauri/src/history.rs`) plus the live budget of 500. The oldest
+ *  events are dropped beyond this — with history capped separately, live
+ *  rows must exceed their own budget before trimming reaches history. */
+export const MAX_TIMELINE_EVENTS = 2500;
 
 /**
  * Derives timeline events from successive `tab-status` snapshots. Payloads are
@@ -164,16 +167,18 @@ export function displayOrder(events: TimelineEvent[]): TimelineEvent[] {
 }
 
 /**
- * Transcript prompts as timeline rows. Ids are negative so they can never
+ * Transcript rows as timeline events. Ids are negative so they can never
  * collide with the tracker's positive ids in the same per-tab array
  * (markers key on positive ids; historical rows navigate by locating their
- * prompt text in the terminal buffer). Arrival order puts
- * history first; `displayOrder` sorts by timestamp anyway.
+ * text in the terminal buffer). `idFloor` continues below the lowest id
+ * already present, so a second session's history loaded into the same tab
+ * keeps unique ids. Arrival order puts history first; `displayOrder` sorts
+ * by timestamp anyway.
  */
-export function historyEvents(prompts: HistoryPrompt[]): TimelineEvent[] {
+export function historyEvents(prompts: HistoryPrompt[], idFloor = 0): TimelineEvent[] {
   return prompts.map((prompt, index) => ({
-    id: -(index + 1),
-    kind: 'turn-start',
+    id: idFloor - index - 1,
+    kind: prompt.kind === 'answer' ? ('answer' as const) : ('turn-start' as const),
     at: prompt.at,
     msg: prompt.msg,
     historical: true,

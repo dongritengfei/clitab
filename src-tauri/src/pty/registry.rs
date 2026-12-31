@@ -75,6 +75,11 @@ pub struct TabRecord {
     /// on restore alongside the resume / relaunch line. Cleared on the next
     /// agent launch.
     pub last_agent_args: Vec<String>,
+    /// Epoch ms of the launch/resume that started the current agent run.
+    /// Unbound-tab recovery only accepts a transcript created around this
+    /// time, so an older closed session is never resumed; cleared when the
+    /// agent exits.
+    pub agent_started_at: Option<u64>,
     /// Restored tab whose resume has not been issued yet. Set at restore for
     /// resumable tabs; cleared by `begin_resume` / `cancel_resume`.
     pub resume_pending: bool,
@@ -96,6 +101,11 @@ pub struct Registry {
     /// unit tests and when the config dir is unavailable — persistence then
     /// silently no-ops, exactly like `last_cwd.rs`.
     persist_dir: Option<PathBuf>,
+    /// Serializes snapshot capture with the write+rename. Without it two
+    /// persisting threads can snapshot different states and rename out of
+    /// order, leaving an older snapshot (a lost session binding or pending
+    /// resume) as the final file.
+    persist_lock: Mutex<()>,
 }
 
 /// What a Stop hook means for the caller (session.rs): `Idle` is the cue to
@@ -108,6 +118,13 @@ pub enum StopOutcome {
     Ignored,
     Idle,
     AutoSubmit(Option<String>),
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Registry {
@@ -140,6 +157,7 @@ impl Registry {
             agent_running: false,
             last_agent: None,
             last_agent_args: Vec::new(),
+            agent_started_at: None,
             resume_pending: false,
             restored_session: false,
         };
@@ -288,15 +306,30 @@ impl Registry {
         lock(&self.active).clone()
     }
 
-    /// A prompt hook carried a session binding: record it. Change-gated —
-    /// the same binding re-arrives on every prompt of a session, and only
-    /// the first (or a genuinely new session) is worth a write.
-    pub fn set_session(&self, id: &str, binding: SessionBinding) {
+    /// A prompt hook (or a manual `--resume <sid>` launch) carried a session
+    /// binding: record it. Change-gated — the same binding re-arrives on
+    /// every prompt of a session, and only the first (or a genuinely new
+    /// session) is worth a write. Returns true only on a real change, which
+    /// is the caller's cue to tell the renderer to load transcript history.
+    pub fn set_session(&self, id: &str, binding: SessionBinding) -> bool {
         self.mutate(id, |tab| {
             if tab.session.as_ref() == Some(&binding) {
                 return false;
             }
             tab.session = Some(binding);
+            true
+        })
+    }
+
+    /// Drop the previous session binding when a new agent launch has no
+    /// `--resume` targeting it: keeping the old sid would make a later quit
+    /// resume an already-closed session instead of the new one.
+    pub fn clear_session(&self, id: &str) {
+        self.mutate(id, |tab| {
+            if tab.session.is_none() {
+                return false;
+            }
+            tab.session = None;
             true
         });
     }
@@ -310,6 +343,13 @@ impl Registry {
                 return false;
             }
             tab.agent_running = running;
+            if running {
+                if tab.agent_started_at.is_none() {
+                    tab.agent_started_at = Some(now_ms());
+                }
+            } else {
+                tab.agent_started_at = None;
+            }
             true
         });
     }
@@ -326,6 +366,7 @@ impl Registry {
             tab.agent_running = true;
             tab.last_agent = Some(agent);
             tab.last_agent_args = args;
+            tab.agent_started_at = Some(now_ms());
             true
         });
     }
@@ -352,6 +393,7 @@ impl Registry {
             }
             tab.resume_pending = false;
             tab.agent_running = true;
+            tab.agent_started_at = Some(now_ms());
             true
         })
     }
@@ -365,6 +407,7 @@ impl Registry {
         self.mutate(id, |tab| {
             tab.resume_pending = false;
             tab.restored_session = false;
+            tab.agent_started_at = None;
             if tab.has_program_title {
                 tab.has_program_title = false;
                 tab.title = tab.cwd.clone();
@@ -603,6 +646,7 @@ impl Registry {
                     agent_running: t.agent_running || t.resume_pending,
                     agent: t.last_agent,
                     agent_args: t.last_agent_args,
+                    agent_started_at: t.agent_started_at,
                 })
                 .collect(),
             active_index,
@@ -611,8 +655,8 @@ impl Registry {
 
     // Persistence map (spec Q6). Snapshot-relevant mutators write the file:
     //   insert, insert_record, remove, reorder, set_title, set_cwd,
-    //   clear_program_title, set_active, set_session, set_agent_running,
-    //   agent_started, begin_resume, cancel_resume
+    //   clear_program_title, set_active, set_session, clear_session,
+    //   set_agent_running, agent_started, begin_resume, cancel_resume
     // Turn-protocol mutators deliberately do NOT (turn state is not part of
     // the snapshot; a restored tab starts protocol-fresh):
     //   set_waiting, clear_waiting, begin_turn, begin_auto_turn, set_tool,
@@ -625,6 +669,7 @@ impl Registry {
         let Some(dir) = &self.persist_dir else {
             return;
         };
+        let _guard = lock(&self.persist_lock);
         crate::restore::save(dir, &self.snapshot());
     }
 }
@@ -1223,6 +1268,7 @@ mod tests {
             agent_running: true,
             last_agent: None,
             last_agent_args: Vec::new(),
+            agent_started_at: None,
             resume_pending: true,
             restored_session: true,
         }
@@ -1246,6 +1292,20 @@ mod tests {
         assert_eq!(registry.get("t1").unwrap().session.unwrap().sid, "s-1");
     }
 
+    /// A fresh launch without `--resume` drops the old binding: the next
+    /// quit must not resume the session the user already exited.
+    #[test]
+    fn clear_session_drops_a_stale_binding() {
+        let registry = Registry::new();
+        registry.insert("t1".into(), "/tmp".into());
+        registry.set_session("t1", binding("s-old"));
+        registry.clear_session("t1");
+        assert!(registry.get("t1").unwrap().session.is_none());
+        assert!(registry.snapshot().tabs[0].session.is_none());
+        // No-op when already empty.
+        registry.clear_session("t1");
+    }
+
     /// The shell integration's strict launch signal: `agent_running` without
     /// any hook event (a never-prompted agent fires none), plus the kind for
     /// the restore's plain relaunch.
@@ -1257,6 +1317,8 @@ mod tests {
         let tab = registry.get("t1").unwrap();
         assert!(tab.agent_running, "the agent binary is running — no hook needed");
         assert_eq!(tab.last_agent, Some(AgentKind::Claude));
+        let started = tab.agent_started_at.expect("launch timestamp recorded");
+        assert_eq!(registry.snapshot().tabs[0].agent_started_at, Some(started));
         // Latest launch wins (claude exited, qoder started in the same tab).
         registry.agent_started("t1", AgentKind::Qoder, vec![]);
         assert_eq!(registry.get("t1").unwrap().last_agent, Some(AgentKind::Qoder));
@@ -1264,6 +1326,7 @@ mod tests {
         // agent_running, and the next launch re-records anyway.
         registry.set_agent_running("t1", false);
         assert_eq!(registry.get("t1").unwrap().last_agent, Some(AgentKind::Qoder));
+        assert_eq!(registry.get("t1").unwrap().agent_started_at, None);
         // Unknown tabs are a silent no-op, like every other mutator.
         registry.agent_started("nope", AgentKind::Claude, vec![]);
     }

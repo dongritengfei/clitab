@@ -5,10 +5,11 @@ import {
   TAB_GONE,
   type AttachStreamResponse,
   type FocusTabPayload,
-  type HistoryPrompt,
   type MenuShortcutPayload,
   type PromptReadyPayload,
   type PtyOutputPayload,
+  type SessionBoundPayload,
+  type SessionHistory,
   type Tab,
   type TabCwdPayload,
   type TabExitPayload,
@@ -210,6 +211,11 @@ export function useTabManager(): TabManagerState {
   // first focus fires it exactly once per app run (and guards the double
   // invoke of dev-mode StrictMode).
   const resumedTabs = useRef(new Set<string>());
+  // Session ids whose transcript history is already merged into the tab's
+  // timeline (in flight or done): each session's rows load exactly once, so
+  // a `/resume` back to an earlier session never prepends duplicates.
+  // Persisted alongside the events so a webview reload keeps the guard.
+  const historySids = useRef(new Map<string, Set<string>>());
   // Mirror of the timelines state so navigateToEvent can look up sibling
   // events without joining the callback's dependency list.
   const timelinesRef = useRef(timelines);
@@ -269,15 +275,27 @@ export function useTabManager(): TabManagerState {
       const markerMap = markers.current.get(tabId);
       const term = getTerm(tabId);
       const cursorLine = term ? term.buffer.active.baseY + term.buffer.active.cursorY : null;
+      const restored = restoredOffsets.current.get(tabId);
       const lines: Record<string, number> = {};
       for (const ev of events) {
         if (ev.historical || ev.id <= 0) continue;
         const marker = markerMap?.get(ev.id);
         if (marker && !marker.isDisposed && cursorLine !== null) {
           lines[String(ev.id)] = marker.line - cursorLine;
+        } else {
+          // Before the terminal rebinds (reload: the state effect runs first),
+          // the previously saved offset is still the right anchor — keep it
+          // instead of overwriting the store with an empty table.
+          const offset = restored?.get(ev.id);
+          if (offset !== undefined) lines[String(ev.id)] = offset;
         }
       }
-      savePersistedTimeline(tabId, { events, lines });
+      const sids = historySids.current.get(tabId);
+      savePersistedTimeline(tabId, {
+        events,
+        lines,
+        historySids: sids && sids.size > 0 ? [...sids] : undefined,
+      });
     }
   }, []);
 
@@ -331,31 +349,64 @@ export function useTabManager(): TabManagerState {
     };
   }, [persistTimelinesNow]);
 
-  // Prepend the resumed session's transcript prompts as display-only history
-  // rows. They share the live timeline's array and cap; historical rows have
-  // negative ids and no markers, so cap-trimming them needs no marker
-  // cleanup, and live rows (always newer) are never the ones dropped here.
-  const loadSessionHistory = useCallback(async (tabId: string) => {
-    let prompts: HistoryPrompt[];
-    try {
-      prompts = await invoke<HistoryPrompt[]>('session_history', { tabId });
-    } catch (err) {
-      // TAB_GONE (the tab closed mid-load) or any backend failure: history
-      // is best-effort and must never surface an error banner.
-      console.debug('session_history failed:', describeError(err));
-      return;
-    }
-    if (prompts.length === 0) return;
-    const historical = historyEvents(prompts);
-    setTimelines((prev) => {
-      // Idempotence guard: a StrictMode double-invoke or a list_tabs /
-      // tab-created race must not prepend the same history twice.
-      if (prev[tabId]?.some((e) => e.historical)) return prev;
-      const merged = [...historical, ...(prev[tabId] ?? [])];
-      if (merged.length <= MAX_TIMELINE_EVENTS) return { ...prev, [tabId]: merged };
-      return { ...prev, [tabId]: merged.slice(-MAX_TIMELINE_EVENTS) };
-    });
-  }, []);
+  // Prepend a session's transcript rows (prompts and AskUserQuestion answers)
+  // as history. Triggered by every resume path: restored tabs (maybeResume),
+  // a manual `--resume <sid>` launch and in-TUI `/resume` (session-bound).
+  // Each sid loads exactly once per tab; rows already represented by a live
+  // event (same kind + text) are skipped so a mid-run resume never doubles
+  // them. Historical rows have negative ids and no markers; navigation
+  // locates their text in the terminal buffer at click time.
+  const loadSessionHistory = useCallback(
+    async (tabId: string) => {
+      let history: SessionHistory;
+      try {
+        history = await invoke<SessionHistory>('session_history', { tabId });
+      } catch (err) {
+        // TAB_GONE (the tab closed mid-load) or any backend failure: history
+        // is best-effort and must never surface an error banner.
+        console.debug('session_history failed:', describeError(err));
+        return;
+      }
+      const { sid, prompts } = history;
+      if (!sid || prompts.length === 0) return;
+      let sids = historySids.current.get(tabId);
+      if (!sids) {
+        sids = new Set();
+        historySids.current.set(tabId, sids);
+      }
+      if (sids.has(sid)) return;
+      const hadGuard = sids.size > 0;
+      // Mark in flight before the state update: concurrent triggers
+      // (StrictMode double invoke, session-bound racing maybeResume) must
+      // not prepend the same session twice.
+      sids.add(sid);
+      setTimelines((prev) => {
+        const existing = prev[tabId] ?? [];
+        // Legacy persisted timelines (pre historySids) already hold history
+        // rows with no sid attribution — reloading would double them.
+        if (!hadGuard && existing.some((e) => e.historical)) return prev;
+        const liveKeys = new Set(
+          existing
+            .filter((e) => !e.historical && e.msg)
+            .map((e) => `${e.kind}\u0000${e.msg}`)
+        );
+        const fresh = prompts.filter((p) => {
+          const kind = p.kind === 'answer' ? 'answer' : 'turn-start';
+          return !liveKeys.has(`${kind}\u0000${p.msg}`);
+        });
+        if (fresh.length === 0) return prev;
+        let floor = 0;
+        for (const e of existing) if (e.id < floor) floor = e.id;
+        const merged = [...historyEvents(fresh, floor), ...existing];
+        if (merged.length <= MAX_TIMELINE_EVENTS) return { ...prev, [tabId]: merged };
+        return { ...prev, [tabId]: merged.slice(-MAX_TIMELINE_EVENTS) };
+      });
+      // The state effect persists on commit; this covers the no-change paths
+      // (everything deduped) so the sid guard still reaches sessionStorage.
+      window.setTimeout(() => persistTimelinesNow(), 0);
+    },
+    [persistTimelinesNow]
+  );
 
   // First focus of a restored tab (spec Q4's lazy path): issue its pending
   // resume, then load the transcript history. The startup-restored active
@@ -378,6 +429,17 @@ export function useTabManager(): TabManagerState {
     [loadSessionHistory]
   );
 
+  // Whatever path focuses a tab — switchTab, list_tabs, tab-created, or the
+  // auto-focus after a close/exit — a restored tab owes its lazy resume and
+  // history load on first activation. Keyed on the active id so the
+  // close/exit path (which sets activeTabId directly) is covered too;
+  // maybeResume's resumedTabs guard keeps it exactly-once.
+  useEffect(() => {
+    if (!safeActiveTabId) return;
+    const tab = tabsRef.current.find((t) => t.id === safeActiveTabId);
+    if (tab) maybeResume(tab);
+  }, [safeActiveTabId, maybeResume]);
+
   const abandonTab = useCallback((tabId: string) => {
     handlers.current.delete(tabId);
     trackers.current.delete(tabId);
@@ -390,6 +452,7 @@ export function useTabManager(): TabManagerState {
     clearPersistedTimeline(tabId);
     clearTermSnapshot(tabId);
     resumedTabs.current.delete(tabId);
+    historySids.current.delete(tabId);
     setTimelines((prev) => {
       const { [tabId]: _dropped, ...rest } = prev;
       return rest;
@@ -893,6 +956,9 @@ export function useTabManager(): TabManagerState {
           const saved = persisted[tab.id];
           if (!saved || saved.events.length === 0) continue;
           restoredTimelines[tab.id] = saved.events;
+          if (saved.historySids && saved.historySids.length > 0) {
+            historySids.current.set(tab.id, new Set(saved.historySids));
+          }
           const offsets = new Map<number, number>();
           for (const [key, offset] of Object.entries(saved.lines)) {
             const id = Number(key);
@@ -1223,6 +1289,13 @@ export function useTabManager(): TabManagerState {
           setActiveTabId(created.id);
           maybeResume(created);
         }
+      }),
+      // A genuinely new session binding (first prompt, manual `--resume`,
+      // in-TUI `/resume`): load its transcript history. The per-sid guard in
+      // loadSessionHistory makes the first-prompt case a no-op when the
+      // restored tab already loaded the same session.
+      listen<SessionBoundPayload>('session-bound', ({ payload }) => {
+        void loadSessionHistory(payload.tab_id);
       })
     );
 
@@ -1237,6 +1310,7 @@ export function useTabManager(): TabManagerState {
     };
   }, [
     abandonTab,
+    loadSessionHistory,
     maybeResume,
     outputReady,
     persistTimelinesNow,

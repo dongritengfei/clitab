@@ -181,6 +181,31 @@ pub fn decode_session(json: &str) -> Option<SessionBinding> {
     })
 }
 
+/// The sid a manual `<agent> --resume <sid>` launch names, from the shell
+/// integration's launch args. `--resume` fires no hook, so this is the only
+/// way a hand-typed resume binds its session before the next prompt — which
+/// is what lets the timeline load the transcript history immediately.
+/// `--continue` / an interactive picker carry no sid and stay unbound until
+/// the next prompt hook. Same charset guard as every other sid ingress.
+pub fn resume_sid(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let sid = if arg == "--resume" || arg == "-r" {
+            iter.next().map(String::as_str)
+        } else if let Some(rest) = arg.strip_prefix("--resume=").or_else(|| arg.strip_prefix("-r=")) {
+            Some(rest)
+        } else {
+            None
+        };
+        if let Some(sid) = sid.filter(|s| !s.starts_with('-')) {
+            if is_valid_sid(sid) {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
 /// Classifies a prompt hook's text: Claude Code injects background-task
 /// completion notices (`<task-notification>` XML) through the user prompt
 /// pipeline — the UserPromptSubmit hook fires with the XML as the prompt.
@@ -419,6 +444,24 @@ mod tests {
             decode(r#"{"e":"prompt","msg":"hi"}"#),
             Some(StatusEvent::Prompt { msg: Some("hi".into()) })
         );
+    }
+
+    #[test]
+    fn resume_sid_reads_the_launch_flag_forms() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(resume_sid(&args(&["--resume", "abc-123"])), Some("abc-123"));
+        assert_eq!(resume_sid(&args(&["--resume=abc-123"])), Some("abc-123"));
+        assert_eq!(resume_sid(&args(&["-r", "abc-123"])), Some("abc-123"));
+        assert_eq!(resume_sid(&args(&["-r=abc-123"])), Some("abc-123"));
+        assert_eq!(resume_sid(&args(&["--yolo", "--resume", "abc-123"])), Some("abc-123"));
+        // No sid named: interactive picker, --continue, plain launch.
+        assert_eq!(resume_sid(&args(&["--resume"])), None);
+        assert_eq!(resume_sid(&args(&["--resume", "--yolo"])), None);
+        assert_eq!(resume_sid(&args(&["--continue"])), None);
+        assert_eq!(resume_sid(&args(&[])), None);
+        // Same injection guard as the hook path.
+        assert_eq!(resume_sid(&args(&["--resume", "a; rm -rf /"])), None);
+        assert_eq!(resume_sid(&args(&["--resume=$(whoami)"])), None);
     }
 
     /// The snapshot file round-trips bindings through serde.

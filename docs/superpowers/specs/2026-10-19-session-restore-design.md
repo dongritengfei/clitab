@@ -105,3 +105,55 @@ prompts as display-only history rows.
 - Rust unit tests for every new pure module (project rule: `npm test` =
   `cargo test --lib`; no frontend test runner — `npm run typecheck` is the
   frontend gate).
+
+## Update (2026-12-31): complete history on every resume path
+
+Supersedes Q7 / D6 and the "no historical answers" non-goal, per the user's
+requirement that *any* resumed Claude/Qoder session immediately show its full
+historical timeline, independent of the terminal's displayable scrollback:
+
+- **Extraction is no longer plain-string-only.** Real prompts also ride
+  content arrays (text + image attachments); Qoder's `humanInput.text` holds
+  the exact typed text and wins when present. AskUserQuestion **answers** are
+  extracted too — the tool_result wrapper string stripped to the identical
+  text the live answer hook's jq produces (structured `toolUseResult.answers`
+  fallback), so historical and live answer rows dedupe by text. Excluded:
+  sidechain, `isMeta`, compaction (`isCompactSummary` /
+  `isVisibleInTranscriptOnly`), injected wrappers, and
+  `[Request interrupted by user …]`. Verified against real transcripts.
+- **History loads on every resume path**, not just restored tabs: a manual
+  `<agent> --resume <sid>` launch binds the sid from the shell integration's
+  launch args (`status::resume_sid`), and any genuine binding change emits
+  `session-bound` → the renderer loads that session's transcript. In-TUI
+  `/resume` fires no hook, so its history arrives at the next prompt (the
+  binding change) — the earliest signal the protocol offers.
+- **Caps split**: history gets its own `HISTORY_CAP` = 2000; live rows keep
+  500; `MAX_TIMELINE_EVENTS` = 2500 combined. Each sid loads once per tab
+  (`historySids`, persisted with the timeline across reloads); rows a live
+  event already represents (same kind + text) are not doubled.
+- **Lazy-resume coverage**: an effect on the active tab id triggers
+  `maybeResume` on every focus path, including the auto-focus after a
+  close/exit (previously only switchTab / list_tabs / tab-created).
+- Historical rows remain click-navigable by buffer text search (the v1
+  "display-only" non-goal was already lifted by 83cebd7); a click no-ops when
+  the text has left the scrollback — the timeline itself still shows every
+  row.
+- **Unbound-tab recovery (safety-gated)**: a tab alive at quit whose snapshot
+  has no `session` recovers a transcript for its cwd under
+  `~/.claude|.qoder/projects/<cwd-encoded>/` only when the transcript's
+  creation time lies within the recorded `agent_started_at` launch window
+  (closest match wins); an older closed session can never be resurrected.
+  Exited tabs (`agent_running=false`, set by `claude-done`) and legacy
+  snapshots without `agent_started_at` skip recovery and fall back to the
+  plain relaunch/shell. Beyond the binding, the tab keeps its
+  `agent_started_at` timestamp through snapshot round-trips; exit clears it.
+  A live agent launch without `--resume` clears the old binding
+  (`Registry::clear_session`), so starting a fresh agent after exiting a
+  session cannot inherit the stale sid and resurrect that closed session on
+  the next restart.
+  Manual `--resume` launch-arg binding now
+  actually sees resume flags: `osc::parse_launch_args` keeps them for
+  `status::resume_sid`, and `session.rs` strips them only before snapshotting
+  `last_agent_args`. Snapshot capture + write+rename is serialized behind a
+  registry mutex so concurrent persists cannot rename an older snapshot over
+  a newer one.

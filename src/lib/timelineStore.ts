@@ -14,6 +14,9 @@ export interface PersistedTimeline {
   events: TimelineEvent[];
   /** eventId (positive ids only) → marker offset from the cursor line. */
   lines: Record<string, number>;
+  /** Session ids whose transcript history is already in `events`: a reload
+   *  must not prepend the same session's rows again. */
+  historySids?: string[];
 }
 
 const PREFIX = 'clitab.timeline.';
@@ -49,7 +52,10 @@ function parse(raw: string): PersistedTimeline | null {
         if (typeof line === 'number' && Number.isFinite(line)) lines[key] = line;
       }
     }
-    return { events, lines };
+    const historySids = Array.isArray(value.historySids)
+      ? value.historySids.filter((sid): sid is string => typeof sid === 'string')
+      : undefined;
+    return { events, lines, historySids };
   } catch {
     return null;
   }

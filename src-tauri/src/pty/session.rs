@@ -470,7 +470,56 @@ impl PtySession {
                 // untouched — PromptReady / TitleChanged own it (same
                 // invariant as `stop`).
                 if let Some(agent) = status::AgentKind::from_cmd(&cmd) {
-                    registry.agent_started(tab_id, agent, args);
+                    // Replay args exclude resume flags: restore appends the
+                    // canonical binding sid itself, so persisting an old
+                    // `--resume` would duplicate (and pin) it.
+                    let resume_sid = status::resume_sid(&args);
+                    if resume_sid.is_none() {
+                        // A fresh launch (no `--resume`) means the previously
+                        // bound session is no longer the one open in this
+                        // tab; keeping its sid would resurrect a closed
+                        // session at the next restore.
+                        registry.clear_session(tab_id);
+                    }
+                    registry.agent_started(
+                        tab_id,
+                        agent,
+                        crate::osc::without_resume_flags(&args),
+                    );
+                    // A hand-typed `--resume <sid>` fires no hook: bind the
+                    // session from the launch args so history loads now, not
+                    // at the next prompt.
+                    if let Some(sid) = resume_sid {
+                        let already_bound = registry
+                            .get(tab_id)
+                            .and_then(|tab| tab.session)
+                            .is_some_and(|b| b.sid == sid && b.agent == agent);
+                        if !already_bound {
+                            let transcript = registry
+                                .get(tab_id)
+                                .and_then(|tab| {
+                                    let binding = status::SessionBinding {
+                                        agent,
+                                        sid: sid.to_string(),
+                                        transcript: None,
+                                    };
+                                    crate::history::transcript_for(&binding, &tab.cwd)
+                                })
+                                .filter(|path| path.is_file())
+                                .map(|path| path.to_string_lossy().into_owned());
+                            let binding = status::SessionBinding {
+                                agent,
+                                sid: sid.to_string(),
+                                transcript,
+                            };
+                            if registry.set_session(tab_id, binding) {
+                                let _ = app.emit(
+                                    "session-bound",
+                                    serde_json::json!({ "tab_id": tab_id, "sid": sid }),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             OscEvent::Clitab(json) => {
@@ -483,7 +532,16 @@ impl PtySession {
                 // the previous binding is kept, restore degrades silently
                 // (Review Focus 4).
                 if let Some(binding) = status::decode_session(&json) {
-                    registry.set_session(tab_id, binding);
+                    let sid = binding.sid.clone();
+                    if registry.set_session(tab_id, binding) {
+                        // A genuinely new binding (first prompt of a session,
+                        // or an in-TUI `/resume` to another one): the renderer
+                        // loads the transcript history for it.
+                        let _ = app.emit(
+                            "session-bound",
+                            serde_json::json!({ "tab_id": tab_id, "sid": sid }),
+                        );
+                    }
                 }
                 if let Some(event) = status::decode(&json) {
                     // Any understood hook event proves the agent CLI is alive

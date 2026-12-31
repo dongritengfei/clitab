@@ -12,7 +12,7 @@ mod status;
 mod update;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use history::HistoryPrompt;
+
 use pty::manager::{ManagerError, TabManager};
 use pty::registry::TabRecord;
 use serde::{Deserialize, Serialize};
@@ -229,29 +229,32 @@ fn resume_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), String> 
     state.tab_manager.resume_tab(&tab_id).map_err(ipc_error)
 }
 
-/// The restored session's historical user prompts, oldest first, capped at
-/// `HISTORY_CAP`. Empty (not an error) when the tab has no binding, the
-/// transcript is gone, or hooks were never installed. The transcript scan
-/// can take milliseconds on a large file, so it runs off the UI thread.
+/// The session's historical timeline rows (user prompts and AskUserQuestion
+/// answers), oldest first, capped at `HISTORY_CAP`. Empty (not an error) when
+/// the tab has no binding, the transcript is gone, or hooks were never
+/// installed. The transcript scan can take milliseconds on a large file, so
+/// it runs off the UI thread.
 #[tauri::command]
 async fn session_history(
     state: State<'_, AppState>,
     tab_id: String,
-) -> Result<Vec<HistoryPrompt>, String> {
+) -> Result<history::SessionHistory, String> {
     let record = state
         .tab_manager
         .record(&tab_id)
         .ok_or_else(|| format!("{TAB_GONE}{tab_id}"))?;
     let Some(binding) = record.session else {
-        return Ok(Vec::new());
+        return Ok(history::SessionHistory { sid: String::new(), prompts: Vec::new() });
     };
+    let sid = binding.sid.clone();
     let Some(path) = history::transcript_for(&binding, &record.cwd) else {
-        return Ok(Vec::new());
+        return Ok(history::SessionHistory { sid, prompts: Vec::new() });
     };
     tauri::async_runtime::spawn_blocking(move || {
-        history::user_prompts(&path, history::HISTORY_CAP)
+        history::history_rows(&path, history::HISTORY_CAP)
     })
     .await
+    .map(|prompts| history::SessionHistory { sid, prompts })
     .map_err(|err| format!("history load failed: {err}"))
 }
 
@@ -509,6 +512,7 @@ mod tests {
             agent_running: false,
             last_agent: None,
             last_agent_args: Vec::new(),
+            agent_started_at: None,
             resume_pending: false,
             restored_session: false,
         };
@@ -543,6 +547,7 @@ mod tests {
             agent_running: false,
             last_agent: None,
             last_agent_args: Vec::new(),
+            agent_started_at: None,
             resume_pending: false,
             restored_session: false,
         };
@@ -575,6 +580,7 @@ mod tests {
             agent_running: false,
             last_agent: None,
             last_agent_args: Vec::new(),
+            agent_started_at: None,
             resume_pending: true,
             restored_session: true,
         };

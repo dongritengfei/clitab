@@ -74,15 +74,22 @@ directories. A tab whose agent CLI was still running when the snapshot was
 taken comes back with its session resumed — `<agent> --resume <sid>` is
 injected into the tab's ordinary shell, which keeps shell integration (cwd
 reporting, title revert) working and appends to the same transcript (no
-`--fork-session`). A tab whose agent was *launched but never prompted* (no
-hook ever fired, so no session exists) comes back with the plain `<agent>`
-relaunched instead — a fresh session, the screen the user left behind. Launch
-flags such as `--yolo` are captured by the shell integration's strict launch
-signal (preexec reports the shell-expanded argv) and replayed, shell-quoted, on
-both the `--resume` and the plain relaunch.
+`--fork-session`). A session the user exited is **never** resumed: the shell
+integration's `claude-done` clears liveness, so the snapshot records
+`agent_running=false` and the tab comes back as its plain shell. For an alive
+tab whose snapshot has no session binding (its session predates the binding
+hooks), restore may recover a transcript only when it was created around the
+recorded launch timestamp — an older closed session in the same cwd is never
+picked. Snapshots without a launch timestamp fall back to relaunching the
+plain `<agent>` rather than guessing. Launch flags such as `--yolo` are
+captured by the shell integration's strict launch signal (preexec reports
+the shell-expanded argv) and replayed, shell-quoted, on both the `--resume`
+and the plain relaunch.
 
 - The binding (`sid`/`tp`/`a`) rides the UserPromptSubmit payload and
   refreshes on every prompt; only the *latest* session per tab is recorded.
+  A fresh agent launch (launch signal without `--resume`) clears the previous
+  binding, so an exited session's sid cannot leak into the next launch.
   Agent liveness comes from existing signals: any hook event ⇒ running,
   the shell integration's strict launch signal (OSC 9 `<agent>-start`,
   preexec-matched on the agent binary itself) ⇒ running, with the agent
@@ -91,19 +98,29 @@ both the `--resume` and the plain relaunch.
   resumed tab alive on injection.
 - Only the previously-active tab resumes at startup; the others resume on
   first activation.
-- After a resume, the timeline prepends the session's historical user prompts,
-  parsed from the transcript JSONL (strict rule: plain-string
-  `message.content`, non-sidechain `type:"user"` records, injected wrappers
-  like `<task-notification>` excluded). These **History** rows stay
-  clickable: the resumed TUI repaints its transcript, so clicking one locates
-  the prompt entry in the terminal buffer and jumps to it (no-op when the
-  prompt is no longer in the buffer).
+- After a resume, the timeline prepends the session's historical rows, parsed
+  from the transcript JSONL: real user prompts (plain-string content, and
+  text(+image) block arrays — Qoder's `humanInput.text` wins when present)
+  plus the user's AskUserQuestion answers (the tool_result wrapper string,
+  stripped to the same text the live answer hook produces). Non-sidechain
+  `type:"user"` records only; injected wrappers (`<task-notification>`, …),
+  meta records, compaction summaries and `[Request interrupted by user …]`
+  markers are excluded. History loads on **every** resume path, not just
+  restored tabs: a manual `<agent> --resume <sid>` launch binds the session
+  from the shell integration's launch args, and any genuine binding change
+  (first prompt of a session, in-TUI `/resume` picked up at the next prompt)
+  emits `session-bound`, which triggers the load. Each session's rows load
+  once per tab; rows a live event already represents are not doubled. These
+  **History** rows stay clickable: the resumed TUI repaints its transcript,
+  so clicking one locates the entry in the terminal buffer and jumps to it
+  (no-op when the text is no longer in the buffer).
 - Degradation is silent at every step: hooks not (re)installed or missing jq
-  ⇒ no binding ⇒ tabs still restore, relaunching the plain agent when the
-  launch signal recorded its kind; deleted transcript ⇒ the plain agent is
-  relaunched instead of the exact session; with neither a binding nor a
-  launch signal the resume is cancelled and a kept program title reverts to
-  the cwd. The `sid`
+  ⇒ no binding ⇒ tabs still restore, recovering only a transcript created
+  around the recorded launch timestamp when one exists, else relaunching the
+  plain agent; an exited session (`agent_running=false`) is never recovered
+  or resumed; deleted transcript ⇒ the plain agent is relaunched instead of
+  the exact session; with neither a binding nor a launch signal the resume is
+  cancelled and a kept program title reverts to the cwd. The `sid`
   is charset-checked (`[A-Za-z0-9-]`) at decode time because it is
   interpolated into a shell command line.
 

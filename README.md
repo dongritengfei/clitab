@@ -29,11 +29,13 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
   that point. It even spans agent sessions within a tab.
 - **Session restore** — relaunch to the tabs you left behind: same order,
   same names, and the agent session you were in resumes where it stopped
-  (the active tab automatically, the others on first click); an agent you
-  had launched but never prompted comes back as a fresh launch, and launch
-  flags such as `--yolo` are replayed too. Restored sessions show their
-  earlier prompts as **History** rows in the timeline; clicking one jumps to
-  that prompt in the resumed terminal.
+  (the active tab automatically, the others on first click); a session you
+  exited stays closed, an agent you had launched but never prompted comes
+  back as a fresh launch, and launch flags such as `--yolo` are replayed too. Resumed sessions show their full
+  earlier history — prompts and AskUserQuestion answers — as **History** rows
+  in the timeline, on every resume path (restored tabs, a manual
+  `--resume <sid>`, or `/resume` inside the agent); clicking one jumps to
+  that entry in the resumed terminal.
 - **Read history while agents run** — scroll away from the bottom and the
   view stays where you stopped while output keeps streaming below; a
   `New output ↓` pill appears when new output arrives — click it, or scroll

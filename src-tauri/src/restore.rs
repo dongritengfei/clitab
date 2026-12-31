@@ -57,6 +57,12 @@ pub struct SnapshotTab {
         deserialize_with = "deserialize_tolerant_args"
     )]
     pub agent_args: Vec<String>,
+    /// Epoch ms of the last agent launch signal (or injected resume) for this
+    /// tab. Unbound-tab recovery only accepts a transcript created around
+    /// this launch, so an older closed session can never be resurrected.
+    /// Absent in older snapshots → recovery is skipped (plain relaunch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_started_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +186,7 @@ mod tests {
                     agent_running: false,
                     agent: None,
                     agent_args: Vec::new(),
+                    agent_started_at: None,
                 },
                 SnapshotTab {
                     cwd: "/b".into(),
@@ -193,6 +200,7 @@ mod tests {
                     agent_running: true,
                     agent: Some(AgentKind::Claude),
                     agent_args: vec!["--dangerously-skip-permissions".into()],
+                    agent_started_at: Some(1_700_000_000_000),
                 },
             ],
             Some(1),

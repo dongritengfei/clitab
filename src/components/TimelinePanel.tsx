@@ -53,7 +53,7 @@ const TimelineRow = React.memo(function TimelineRow({ ev, onNavigate }: Timeline
       }}
       title={
         historical
-          ? "Jump to this prompt in the resumed terminal (from the session's transcript)"
+          ? "Jump to this entry in the resumed terminal (from the session's transcript)"
           : 'Jump to this point in the terminal'
       }
     >

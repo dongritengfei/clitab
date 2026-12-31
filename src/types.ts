@@ -155,6 +155,32 @@ export interface UpdateProgressPayload {
   done: boolean;
 }
 
+/** One hook event that does not match clitab's expected config. Mirrors
+ *  `HookIssue` in `src-tauri/src/hooks.rs`. */
+export interface HookIssue {
+  event: string;
+  /** `missing` | `outdated` | `duplicate` | `matcher` | `invalid` */
+  kind: string;
+  detail?: string | null;
+}
+
+/** Startup hook-config verdict for one agent. Mirrors `AgentHookStatus` in
+ *  `src-tauri/src/hooks.rs`. */
+export interface AgentHookStatus {
+  agent: 'claude' | 'qoder';
+  label: string;
+  settingsPath: string;
+  ok: boolean;
+  issues: HookIssue[];
+  /** Copy-paste prompt that tells the agent how to update its own hooks. */
+  prompt: string;
+}
+
+/** Result of `check_hooks`. Mirrors `HookReport` in `src-tauri/src/hooks.rs`. */
+export interface HookCheckReport {
+  agents: AgentHookStatus[];
+}
+
 /**
  * Prefix of the error a command returns when the tab it names no longer
  * exists. Mirrors `TAB_GONE` in `src-tauri/src/lib.rs`.

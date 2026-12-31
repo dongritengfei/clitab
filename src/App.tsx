@@ -4,6 +4,7 @@ import { TabList } from './components/TabList';
 import { Terminal } from './components/Terminal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { UpdatePill } from './components/UpdatePill';
+import { HookUpdateNotice } from './components/HookUpdateNotice';
 import { useTabManager } from './hooks/useTabManager';
 import { loadNumber, saveNumber } from './lib/prefs';
 import { clamp } from './lib/num';
@@ -286,6 +287,7 @@ function App() {
         onNavigate={navigateEvent}
       />
       <UpdatePill />
+      <HookUpdateNotice />
     </div>
   );
 }

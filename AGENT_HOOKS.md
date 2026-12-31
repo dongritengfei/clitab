@@ -24,6 +24,17 @@ the wiki:
 When a hook command changes, update the wiki's `Agent-Setup.md` and
 `Agent-Setup.zh.md` — the two JSON blocks must stay byte-identical.
 
+## Startup hook check
+
+At launch clitab checks each installed agent's settings file (an agent is
+checked when its `~/.claude` or `~/.qoder` directory exists) against the
+expected OSC 7777 commands in `src-tauri/src/hooks.rs`. If any of the five
+events is missing, outdated, duplicated or has a drifted matcher, a modal
+lists the offending events and offers a ready-to-paste update prompt with a
+Copy button. Dismissing lasts for the current launch. When the protocol
+changes, update the expected commands in `hooks.rs` together with the wiki
+prompts.
+
 ## How it works
 
 - Each hook `printf`s one JSON payload wrapped in `ESC ] 7777 ; … ESC \` to

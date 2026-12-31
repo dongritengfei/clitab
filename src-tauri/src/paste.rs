@@ -220,6 +220,34 @@ fn read_clipboard() -> Result<ClipboardContent, String> {
     Ok(ClipboardContent::Empty)
 }
 
+#[cfg(target_os = "macos")]
+fn write_clipboard(text: &str) -> Result<(), String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+
+    let pboard = NSPasteboard::generalPasteboard();
+    pboard.clearContents();
+    // SAFETY: the pasteboard type constant is an immutable `extern static`.
+    let string_type = unsafe { &*NSPasteboardTypeString };
+    if pboard.setString_forType(&NSString::from_str(text), string_type) {
+        Ok(())
+    } else {
+        Err("could not write to the clipboard".to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_clipboard(_text: &str) -> Result<(), String> {
+    Err("clipboard copy is only supported on macOS".to_string())
+}
+
+/// Replace the pasteboard with plain text (used by the hook-update prompt's
+/// Copy button, where WKWebView's async clipboard API is unreliable).
+#[tauri::command]
+pub fn copy_text(text: String) -> Result<(), String> {
+    write_clipboard(&text)
+}
+
 /// How the renderer should deliver the payload to the terminal. Paths are
 /// sent as literal input so agent CLIs do not rewrite a bracketed paste into
 /// their own file/image syntax (`@path`, `[Image #N]`); text keeps xterm's

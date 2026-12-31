@@ -1,5 +1,6 @@
 mod attention;
 mod history;
+mod hooks;
 mod last_cwd;
 mod menu;
 mod osc;
@@ -431,6 +432,8 @@ pub fn run() {
             set_input_strip_checked,
             open_terminal_link,
             paste::clipboard_paste,
+            paste::copy_text,
+            hooks::check_hooks,
             update::check_for_update,
             update::download_update,
             update::open_update_installer

@@ -77,12 +77,35 @@ interface InputStripProps {
      the menu is gone;
    - at the scroll bottom (⌘⇧B-pinned) the crop is off: the strip extends
      to the screen's last row and pixel-matches the view underneath (a crop
-     there would shift the block down and double its top row at the seam). */
+     there would shift the block down and double its top row at the seam).
+   The raw extent is not applied directly: while output streams it breathes
+   by a row as text scrolls past the block's top boundary, and a repaint split
+   across PTY chunks can blank the chrome for one measurement. Live bytes are
+   coalesced into one mirror write per frame and the extent is stabilized
+   before it reaches the DOM (see considerGeometry), so the strip's height
+   holds steady instead of flickering. */
 const SCAN_DOWN_GAP = 1;
-/** Minimum interval between content scans. A trailing throttle (not a
+/** Minimum interval between geometry measurements. A trailing throttle (not a
     reset-on-every-write debounce): while output streams continuously the strip
     still re-measures every interval instead of starving until output stops. */
-const SCAN_DEBOUNCE_MS = 50;
+const SCAN_MIN_INTERVAL_MS = 30;
+/** Bytes arriving within this window mean the producer is still painting. */
+const STREAM_QUIET_MS = 120;
+/** While idle, a changed geometry must persist this long before it is applied:
+    a repaint split across PTY chunks can momentarily blank the box's chrome,
+    and applying that transient would blink the strip. */
+const CHANGE_CONFIRM_MS = 90;
+/** While streaming, a growth must appear on this many consecutive measurements
+    before it is applied (a half-applied frame can also invent extra rows). */
+const GROW_CONFIRM_SCANS = 2;
+/** A move of the block's *bottom* (a "/" menu opening/closing, chrome changing)
+    is a real layout change, not scrolling noise: apply it once it survives this
+    many consecutive measurements, which outlasts a half-applied repaint. */
+const BOTTOM_CONFIRM_SCANS = 3;
+/** Live chunks are coalesced into one mirror write per frame; this caps the
+    latency when frames are throttled (occluded window) or arrive in a burst. */
+const WRITE_FLUSH_MAX_MS = 60;
+const WRITE_FLUSH_MAX_BYTES = 256 * 1024;
 const textEncoder = new TextEncoder();
 /** Row ceiling, further bounded to 70% of the grid: a strip taller than that
     would cover the very history the user scrolled up to read. Sized against
@@ -194,11 +217,11 @@ export const InputStrip: React.FC<InputStripProps> = ({
   props.current = { fontSize, send, onReady, onPinnedChange, onHeightChange, onError };
 
   // Rendered height in px: content rows quantized to the row grid (see the
-  // lifecycle effect's autoSize). 0 until the first measurement right after
+  // lifecycle effect's measure). 0 until the first measurement right after
   // mount — one frame of zero-height beats a wrong-size flash.
   const [height, setHeight] = useState(0);
-  // Latest autoSize, for callers outside the lifecycle effect (font zoom).
-  const autoSizeRef = useRef<() => void>(() => {});
+  // Latest measure, for callers outside the lifecycle effect (font zoom).
+  const measureRef = useRef<() => void>(() => {});
 
   // Mirror lifecycle: one creation per primary instance, torn down on unmount
   // (the parent unmounts the strip when it hides). StrictMode-safe: the
@@ -216,7 +239,27 @@ export const InputStrip: React.FC<InputStripProps> = ({
     let focusRequested = false;
     let scanTimer: number | undefined;
     let lastScanAt = -Infinity;
-    let lastReportedHeight = -1;
+    let confirmTimer: number | undefined;
+    // Geometry stability (see considerGeometry): the applied block, the
+    // candidate awaiting confirmation, and when/how often it was seen.
+    let appliedGeo: StripGeometry | null = null;
+    let candidate: StripGeometry | null = null;
+    let candidateSince = 0;
+    let candidateScans = 0;
+    let geoInitialized = false;
+    // A resize is user-driven, not streaming noise: apply its geometry at once.
+    let bypassNext = false;
+    let lastCrop = false;
+    let lastFeedAt = -Infinity;
+    // Coalesced mirror writes: one parse/render per frame, not per chunk.
+    let writeParts: Uint8Array[] = [];
+    let writeBytes = 0;
+    let writeRaf: number | undefined;
+    let writeTimer: number | undefined;
+    // Last DOM values written, so an unchanged measurement costs no layout.
+    let lastBottomPx = NaN;
+    let lastLeftPx = NaN;
+    let lastHeightPx = -1;
     // Synchronized-output frame state: syncOpen while bytes after an opening
     // marker are held; syncTail keeps a marker split across chunks matchable.
     let syncOpen = false;
@@ -243,6 +286,81 @@ export const InputStrip: React.FC<InputStripProps> = ({
     // against exactly this geometry. The mirror never drives the PTY size.
     mirror.resize(primary.cols, primary.rows);
 
+    const sameGeo = (a: StripGeometry, b: StripGeometry) =>
+      a.rows === b.rows && a.shiftCells === b.shiftCells;
+
+    const scheduleConfirm = (delay: number) => {
+      if (confirmTimer !== undefined) return;
+      confirmTimer = window.setTimeout(() => {
+        confirmTimer = undefined;
+        measure();
+      }, delay);
+    };
+
+    /**
+     * Whether a freshly scanned block may replace the applied one.
+     *
+     * While the agent streams, the block's top boundary rides the scrolling
+     * output: the row just above the input box alternates between blank and
+     * text as lines push past it, so the raw extent breathes by a row every
+     * few chunks. Applying that breathes the strip's height with it — the
+     * flicker. So while bytes are arriving a rows-only shrink waits for a
+     * pause; growths and moves of the block's bottom (real layout — a menu
+     * opening or closing) apply once confirmed across consecutive scans.
+     * When idle, any change must persist CHANGE_CONFIRM_MS, because
+     * a repaint split across PTY chunks can blank the box's chrome for a
+     * single measurement.
+     */
+    const considerGeometry = (next: StripGeometry, now: number): boolean => {
+      if (!appliedGeo) {
+        appliedGeo = next;
+        return true;
+      }
+      if (sameGeo(next, appliedGeo)) {
+        candidate = null;
+        return false;
+      }
+      if (now - lastFeedAt < STREAM_QUIET_MS) {
+        // shiftCells encodes the block's bottom row: a change there is real
+        // layout (menu open/close, chrome), while a rows-only change is the
+        // top boundary riding the scrolling output.
+        const bottomMoved = next.shiftCells !== appliedGeo.shiftCells;
+        const allowed = bottomMoved || next.rows > appliedGeo.rows;
+        const needed = bottomMoved ? BOTTOM_CONFIRM_SCANS : GROW_CONFIRM_SCANS;
+        if (allowed) {
+          if (candidate && sameGeo(next, candidate)) {
+            candidateScans += 1;
+            if (candidateScans >= needed) {
+              appliedGeo = next;
+              candidate = null;
+              return true;
+            }
+          } else {
+            candidate = next;
+            candidateScans = 1;
+          }
+        } else {
+          candidate = null;
+        }
+        // Re-measure once the stream has had time to pause, so a held change
+        // still lands when no further bytes arrive.
+        scheduleConfirm(STREAM_QUIET_MS);
+        return false;
+      }
+      if (candidate && sameGeo(next, candidate)) {
+        if (now - candidateSince >= CHANGE_CONFIRM_MS) {
+          appliedGeo = next;
+          candidate = null;
+          return true;
+        }
+      } else {
+        candidate = next;
+        candidateSince = now;
+      }
+      scheduleConfirm(Math.max(1, CHANGE_CONFIRM_MS - (now - candidateSince)));
+      return false;
+    };
+
     // Row-grid geometry, measured from the DOM on every pass: `offset` is the
     // gap between the strip's bottom edge (= the wrapper's) and the primary's
     // screen bottom — fit() leaves slack there when the container height is
@@ -251,7 +369,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
     // primary's, and the host height is quantized to whole rows (+1 px for
     // the border-top; global box-sizing is border-box) so the clip edge
     // lands on a row boundary instead of slicing a text row in half.
-    const autoSize = () => {
+    const measure = () => {
       if (disposed) return;
       const screen = primary.element?.querySelector('.xterm-screen') as HTMLElement | null;
       if (!screen || primary.rows < 1) return;
@@ -260,35 +378,56 @@ export const InputStrip: React.FC<InputStripProps> = ({
       const cellH = screenRect.height / primary.rows;
       if (!Number.isFinite(cellH) || cellH <= 0) return;
       const offset = Math.max(0, hostRect.bottom - screenRect.bottom);
+      const left = Math.max(0, screenRect.left - hostRect.left);
       // Before the snapshot lands the mirror buffer is empty; sizing to it
       // would flash a cap-height strip. One row until the fence callback.
       // Scroll-bottom state is read from the *primary's* viewport (the same
       // expression as the parent's awayFromBottom): the mirror never scrolls.
       const primaryBuf = primary.buffer.active;
-      const atBottom = primaryBuf.viewportY + primary.rows >= primaryBuf.length;
+      const crop = !(primaryBuf.viewportY + primary.rows >= primaryBuf.length);
       const geo = snapshotLanded.current
-        ? stripGeometry(mirror, !atBottom)
+        ? stripGeometry(mirror, crop)
         : { rows: 1, shiftCells: 0 };
+      const now = performance.now();
+      // Crossing the scroll-bottom boundary switches the height mode (crop
+      // on/off) and the first real scan establishes the block: both apply at
+      // once — they are not streaming noise.
+      const bypass = bypassNext || crop !== lastCrop || !geoInitialized;
+      bypassNext = false;
+      lastCrop = crop;
+      if (snapshotLanded.current) geoInitialized = true;
+      if (bypass || considerGeometry(geo, now)) {
+        appliedGeo = geo;
+        candidate = null;
+      }
+      const applied = appliedGeo ?? geo;
       // A positive shiftCells slides the mirror below the host's bottom edge,
       // cropping the blank tail out of the clip; 0 keeps its rows exactly
       // over the primary's (pixel-matched overlay).
-      inner.style.bottom = `${offset - geo.shiftCells * cellH}px`;
-      inner.style.left = `${Math.max(0, screenRect.left - hostRect.left)}px`;
-      const nextHeight = offset + 1 + geo.rows * cellH;
-      setHeight(nextHeight);
-      if (nextHeight !== lastReportedHeight) {
-        lastReportedHeight = nextHeight;
+      const bottomPx = offset - applied.shiftCells * cellH;
+      if (bottomPx !== lastBottomPx) {
+        lastBottomPx = bottomPx;
+        inner.style.bottom = `${bottomPx}px`;
+      }
+      if (left !== lastLeftPx) {
+        lastLeftPx = left;
+        inner.style.left = `${left}px`;
+      }
+      const nextHeight = offset + 1 + applied.rows * cellH;
+      if (nextHeight !== lastHeightPx) {
+        lastHeightPx = nextHeight;
+        setHeight(nextHeight);
         props.current.onHeightChange?.(nextHeight);
       }
     };
-    autoSizeRef.current = autoSize;
-    const scheduleScan = () => {
+    measureRef.current = measure;
+    const scheduleMeasure = () => {
       if (scanTimer !== undefined) return;
-      const wait = Math.max(0, SCAN_DEBOUNCE_MS - (performance.now() - lastScanAt));
+      const wait = Math.max(0, SCAN_MIN_INTERVAL_MS - (performance.now() - lastScanAt));
       scanTimer = window.setTimeout(() => {
         scanTimer = undefined;
         lastScanAt = performance.now();
-        autoSize();
+        measure();
       }, wait);
     };
 
@@ -298,10 +437,53 @@ export const InputStrip: React.FC<InputStripProps> = ({
         syncFrameTimer = undefined;
       }
     };
-    const writeMirrorAtomic = (data: Uint8Array) => {
+    const flushWrites = () => {
+      if (writeRaf !== undefined) {
+        cancelAnimationFrame(writeRaf);
+        writeRaf = undefined;
+      }
+      if (writeTimer !== undefined) {
+        window.clearTimeout(writeTimer);
+        writeTimer = undefined;
+      }
+      if (writeParts.length === 0) return;
+      const parts = writeParts;
+      writeParts = [];
+      writeBytes = 0;
+      let total = 0;
+      for (const part of parts) total += part.byteLength;
+      const data = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        data.set(part, offset);
+        offset += part.byteLength;
+      }
+      // Measure from the parsed callback: the buffer then holds everything
+      // that arrived this frame, never a half-applied repaint.
+      mirror.write(data, () => {
+        if (!disposed) scheduleMeasure();
+      });
+    };
+    /** Queue bytes for the mirror; they are parsed as one write per frame. */
+    const queueMirrorWrite = (data: Uint8Array) => {
       if (data.byteLength === 0) return;
-      mirror.write(data);
-      scheduleScan();
+      writeParts.push(data);
+      writeBytes += data.byteLength;
+      if (writeBytes >= WRITE_FLUSH_MAX_BYTES) {
+        flushWrites();
+        return;
+      }
+      if (writeRaf !== undefined) return;
+      writeRaf = requestAnimationFrame(() => {
+        writeRaf = undefined;
+        flushWrites();
+      });
+      // rAF is throttled in occluded/background windows; the timer keeps the
+      // mirror live there and bounds latency during a burst.
+      writeTimer = window.setTimeout(() => {
+        writeTimer = undefined;
+        flushWrites();
+      }, WRITE_FLUSH_MAX_MS);
     };
     const flushSyncFrame = () => {
       clearSyncFrameTimer();
@@ -317,7 +499,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
         data.set(part, offset);
         offset += part.byteLength;
       }
-      writeMirrorAtomic(data);
+      queueMirrorWrite(data);
     };
     const flushStalledSyncFrame = () => {
       syncFrameTimer = undefined;
@@ -345,6 +527,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
     // last byte arrives, even when one chunk carries several frames.
     const writeToMirror = (chunk: Uint8Array) => {
       if (chunk.byteLength === 0) return;
+      lastFeedAt = performance.now();
       const tailLen = syncTail.length;
       const total = new Uint8Array(tailLen + chunk.length);
       total.set(syncTail);
@@ -369,7 +552,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
           if (syncOpen) {
             appendToSyncFrame(chunk.subarray(pos, endInChunk + 1));
           } else {
-            writeMirrorAtomic(chunk.subarray(pos, endInChunk + 1));
+            queueMirrorWrite(chunk.subarray(pos, endInChunk + 1));
             syncOpen = true;
           }
         } else if (syncOpen) {
@@ -377,14 +560,14 @@ export const InputStrip: React.FC<InputStripProps> = ({
           syncOpen = false;
           flushSyncFrame();
         } else {
-          writeMirrorAtomic(chunk.subarray(pos, endInChunk + 1));
+          queueMirrorWrite(chunk.subarray(pos, endInChunk + 1));
         }
         pos = endInChunk + 1;
       }
       const rest = chunk.subarray(pos);
       if (rest.byteLength > 0) {
         if (syncOpen) appendToSyncFrame(rest);
-        else writeMirrorAtomic(rest);
+        else queueMirrorWrite(rest);
       }
       const keep = Math.min(7, total.length);
       syncTail = total.slice(total.length - keep);
@@ -447,19 +630,27 @@ export const InputStrip: React.FC<InputStripProps> = ({
       resize(cols, rows) {
         if (disposed) return;
         mirror.resize(cols, rows);
+        bypassNext = true;
         // The primary's screen element reaches its new size on its next
         // render tick; re-measure after both DOMs have settled.
-        requestAnimationFrame(() => requestAnimationFrame(autoSize));
+        requestAnimationFrame(() => requestAnimationFrame(measure));
       },
       remeasure() {
         if (disposed) return;
-        scheduleScan();
+        // The parent pokes at every re-evaluation (each parsed write, each
+        // scroll). Only crossing the primary's scroll-bottom boundary changes
+        // what the strip must show — live writes schedule their own scan from
+        // the coalesced flush, so everything else is a no-op here.
+        const buf = primary.buffer.active;
+        const crop = !(buf.viewportY + primary.rows >= buf.length);
+        if (crop === lastCrop) return;
+        scheduleMeasure();
       },
     });
 
     // First geometry pass: anchor the mirror and show a minimal strip
     // immediately; the fence callback below sizes it to real content.
-    autoSize();
+    measure();
 
     // Snapshot behind an empty fence write on the primary: the callback runs
     // once every byte queued before it has been parsed, so serialize() sees a
@@ -495,16 +686,23 @@ export const InputStrip: React.FC<InputStripProps> = ({
       detachers.push(
         attachTerminalPaste(inner, mirror, (message) => props.current.onError?.(message))
       );
-      // Size to the snapshot now; the trailing scan covers the flushed
-      // chunks, which are still being parsed.
-      autoSize();
-      scheduleScan();
+      // Size once the snapshot is parsed (an empty fence write on the mirror
+      // runs after everything queued before it); the coalesced flush of the
+      // chunks above measures again from its own parsed callback.
+      mirror.write('', () => {
+        if (!disposed) measure();
+      });
       if (focusRequested) mirror.focus();
     });
 
     return () => {
       disposed = true;
       window.clearTimeout(scanTimer);
+      window.clearTimeout(confirmTimer);
+      window.clearTimeout(writeTimer);
+      if (writeRaf !== undefined) cancelAnimationFrame(writeRaf);
+      writeParts = [];
+      writeBytes = 0;
       clearSyncFrameTimer();
       syncFrame = [];
       syncFrameBytes = 0;
@@ -529,7 +727,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
     const mirror = mirrorRef.current;
     if (mirror && mirror.options.fontSize !== fontSize) {
       mirror.options.fontSize = fontSize;
-      requestAnimationFrame(() => requestAnimationFrame(() => autoSizeRef.current()));
+      requestAnimationFrame(() => requestAnimationFrame(() => measureRef.current()));
     }
   }, [fontSize]);
 

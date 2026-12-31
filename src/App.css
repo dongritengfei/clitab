@@ -419,6 +419,13 @@ body.splitting * {
   overflow-y: auto !important;
 }
 
+/* termScroll.ts trims the hidden blank tail below the last content row from
+   the scroll range; this variable carries the matching scroll-area height
+   (xterm owns the inline height for an untrimmed buffer). */
+.terminal-container .xterm.clitab-content-bottom .xterm-scroll-area {
+  height: var(--clitab-scroll-height) !important;
+}
+
 /* Pinned Input Strip — live mirror of the terminal's bottom rows, overlaid
    on the active pane. Deliberately NOT part of the layout: the PTY size must
    not change when it appears or grows. Height is content-driven and quantized

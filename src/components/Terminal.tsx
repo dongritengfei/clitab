@@ -21,11 +21,16 @@ import {
   TERM_THEME,
 } from '../lib/termInput';
 import {
+  contentBottomY,
+  isAtBottom,
   isProgrammaticScroll,
+  reattachContentBottom,
   scrollLinesNow,
   scrollToBottomNow,
   scrollToLineNow,
   scrollToTopNow,
+  syncContentBottom,
+  syncContentBottomHeight,
 } from '../lib/termScroll';
 import {
   captureContentAnchor,
@@ -312,7 +317,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     if (term && stripEnabledRef.current && isActiveRef.current) {
       const buffer = term.buffer.active;
       const altScreen = buffer.type === 'alternate';
-      const awayFromBottom = buffer.viewportY + term.rows < buffer.length;
+      const awayFromBottom = !isAtBottom(term);
       visible = !altScreen && (awayFromBottom || stripPinnedRef.current);
     }
     if (visible === stripVisibleRef.current) {
@@ -551,7 +556,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       clearGuardFrame = undefined;
       if (disposed || performance.now() > clearGuardUntil) return;
       const buffer = term.buffer.active;
-      if (buffer.type !== 'alternate' && buffer.viewportY + term.rows < buffer.length) {
+      if (buffer.type !== 'alternate' && !isAtBottom(term)) {
         scrollToBottomNow(term);
         syncFollow(false);
         evaluateStripRef.current();
@@ -630,7 +635,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         setPill(false);
         return;
       }
-      const awayFromBottom = buffer.viewportY + term.rows < buffer.length;
+      const awayFromBottom = !isAtBottom(term);
       if (repaintAnchor) {
         if (!awayFromBottom) setPill(false);
         else if (liveOutput) setPill(true);
@@ -679,8 +684,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         repaintDetachedHold = false;
         const buffer = term.buffer.active;
         // Returning to the very bottom re-attaches, matching the follow rules.
-        if (buffer.type !== 'alternate' && buffer.viewportY >= buffer.baseY) {
-          scrollToLineNow(term, buffer.baseY, false);
+        if (buffer.type !== 'alternate' && isAtBottom(term)) {
+          scrollToBottomNow(term);
           syncFollow(false);
           evaluateStripRef.current();
         }
@@ -697,8 +702,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     }
 
     function applyRepaintTarget(target: number) {
-      const buffer = term.buffer.active;
-      const clamped = Math.max(0, Math.min(target, buffer.baseY));
+      const clamped = Math.max(0, Math.min(target, contentBottomY(term)));
       invalidateFitRestore();
       // The pre-clear view was detached; stay detached even if the restored
       // row happens to sit at the bottom of a partially emitted repaint.
@@ -966,7 +970,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       if (buffer.type === 'alternate') return;
       // The marker can also be disposed by a screen reset; a reset leaves the
       // viewport at the bottom, where there is nothing to recover from.
-      if (buffer.viewportY + term.rows >= buffer.length) return;
+      if (isAtBottom(term)) return;
       clearAnchor();
       setPill(false);
       scrollToBottomNow(term);
@@ -1018,9 +1022,21 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     });
 
     // Scroll position drives both the strip's visibility and the follow state.
+    // Clamp xterm-native scroll paths (PageDown, selection auto-scroll, ...)
+    // to the real content bottom too; reaching it re-attaches following. The
+    // re-attach itself scrolls the buffer and re-fires onScroll synchronously:
+    // skip that nested pass, the outer one already settles on the final state.
+    let handlingScroll = false;
     term.onScroll(() => {
-      syncFollow(false);
-      evaluateStripRef.current();
+      if (handlingScroll) return;
+      handlingScroll = true;
+      try {
+        reattachContentBottom(term);
+        syncFollow(false);
+        evaluateStripRef.current();
+      } finally {
+        handlingScroll = false;
+      }
     });
     // Native viewport scrolls (scrollbar drag, PageUp/PageDown, smooth scroll)
     // reach the buffer through xterm's internal request path with the buffer
@@ -1037,24 +1053,24 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       const buffer = term.buffer.active;
       if (buffer.type !== 'alternate' && viewport) {
         if (performance.now() < clearGuardUntil) {
-          if (buffer.viewportY + term.rows < buffer.length) {
+          if (!isAtBottom(term)) {
             scrollToBottomNow(term);
             syncFollow(false);
             evaluateStripRef.current();
             return;
           }
+          reattachContentBottom(term);
         } else if (performance.now() >= fitGuardUntil && !isProgrammaticScroll(term)) {
           // A streaming buffer can advance faster than the viewport's DOM
           // scroll height refresh; a drag to the visual bottom then lands a
           // few lines short of ybase. Treat the DOM's scroll bottom as the
-          // live bottom and re-attach to the true tail.
+          // live bottom and re-attach to the true tail. Landing on the real
+          // content bottom (which can sit above baseY when the screen has a
+          // blank tail) also resumes following.
           const atDomBottom =
             viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
-          if (atDomBottom && buffer.viewportY + term.rows < buffer.length) {
-            scrollToBottomNow(term);
-            syncFollow(false);
-            evaluateStripRef.current();
-            return;
+          if (atDomBottom || isAtBottom(term)) {
+            reattachContentBottom(term);
           }
         }
       }
@@ -1098,7 +1114,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       if (container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) return;
       const buffer = term.buffer.active;
       const isAltScreen = buffer.type === 'alternate';
-      const wasAtBottom = isAltScreen || buffer.viewportY >= buffer.baseY;
+      const wasAtBottom = isAltScreen || isAtBottom(term);
       const prevCols = term.cols;
       const prevRows = term.rows;
       const restoreEpoch = ++fitRestoreEpoch;
@@ -1140,6 +1156,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       }
       if (term.cols === prevCols && term.rows === prevRows) {
         fitAnchorLine = null;
+        syncContentBottomHeight(term);
         syncFollow(false);
         return;
       }
@@ -1169,14 +1186,15 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         if (disposed || restoreEpoch !== fitRestoreEpoch || repaintFlushing) return;
         const b = term.buffer.active;
         if (wasAtBottom) {
-          if (b.viewportY < b.baseY) scrollToBottomNow(term);
+          scrollToBottomNow(term);
         } else if (fitAnchorLine && b.type !== 'alternate') {
           const found = findFitAnchorLine(fitAnchorLine);
           // A missing anchor was trimmed out of the scrollback by the resize;
           // the closest surviving content is the new top.
-          const target = found < 0 ? 0 : Math.max(0, Math.min(found, b.baseY));
+          const target = found < 0 ? 0 : Math.max(0, Math.min(found, contentBottomY(term)));
           if (b.viewportY !== target) scrollLinesNow(term, target - b.viewportY);
         }
+        syncContentBottomHeight(term);
         // A reflow can shift lines under the anchor marker without a scroll;
         // re-derive the follow state (cheap and idempotent).
         syncFollow(false);
@@ -1255,7 +1273,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
             if (clearsScrollback) {
               const before = term.buffer.active;
               if (before.type !== 'alternate') {
-                if (before.viewportY + term.rows < before.length) {
+                if (!isAtBottom(term)) {
                   if (performance.now() - lastFitAt <= REPAINT_RESIZE_WINDOW_MS) {
                     const anchor = captureContentAnchor(before, before.viewportY, term.rows);
                     if (anchor) {
@@ -1271,6 +1289,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
             }
             writeTerm(chunk, seqEnd, () => {
               done?.();
+              syncContentBottom(term);
               flushEviction();
               syncFollow(chunk.byteLength > 0);
               evaluateStripRef.current();
@@ -1285,6 +1304,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
             snapshotActive = false;
             restoringSnapshot = false;
             term.reset();
+            syncContentBottomHeight(term);
             parsedSeq = 0;
           }
           snapshotEligible = true;
@@ -1299,12 +1319,14 @@ const TerminalImpl: React.FC<TerminalProps> = ({
               // Home + ED2: clear the visible screen, keep the replayed
               // history in the scrollback.
               writeTerm('\x1b[H\x1b[2J', replayEnd, () => {
+                syncContentBottom(term);
                 evaluateStripRef.current();
                 notifyReady(false);
               });
               return;
             case 'plain':
               writeTerm(chunk, replayEnd, () => {
+                syncContentBottom(term);
                 evaluateStripRef.current();
                 notifyReady(false);
               });
@@ -1343,6 +1365,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         parsedSeq = snapshot.seq;
         restoringSnapshot = false;
         fit();
+        syncContentBottom(term);
         snapshotEligible = true;
         startAttach(snapshot.seq);
       });

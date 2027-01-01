@@ -60,8 +60,9 @@ const TabListImpl: React.FC<TabListProps> = ({
   onReorderRef.current = onReorder;
   const [draggingId, setDraggingId] = useState<string | null>(null);
 
-  // Arrow navigation inside the tablist: activate and move focus in one step,
-  // which is what a vertical tablist is expected to do.
+  // Arrow/Tab navigation inside the tablist: activate and move focus in one
+  // step, cycling through the tabs (wrapping at both ends), which is what a
+  // vertical tablist is expected to do.
   const focusTab = useCallback(
     (index: number) => {
       const count = tabs.length;
@@ -76,19 +77,20 @@ const TabListImpl: React.FC<TabListProps> = ({
     [tabs, onTabClick]
   );
 
+  const activeIndex = tabs.findIndex((tab) => tab.id === activeTabId);
+  const tabStopIndex = activeIndex < 0 ? 0 : activeIndex;
+
   const onKeyDown = (event: React.KeyboardEvent) => {
-    const active = tabs.findIndex((tab) => tab.id === activeTabId);
-    const current = active < 0 ? 0 : active;
     switch (event.key) {
       case 'ArrowDown':
       case 'ArrowRight':
         event.preventDefault();
-        focusTab(current + 1);
+        focusTab(tabStopIndex + 1);
         break;
       case 'ArrowUp':
       case 'ArrowLeft':
         event.preventDefault();
-        focusTab(current - 1);
+        focusTab(tabStopIndex - 1);
         break;
       case 'Home':
         event.preventDefault();
@@ -98,13 +100,14 @@ const TabListImpl: React.FC<TabListProps> = ({
         event.preventDefault();
         focusTab(tabs.length - 1);
         break;
+      case 'Tab':
+        event.preventDefault();
+        focusTab(tabStopIndex + (event.shiftKey ? -1 : 1));
+        break;
       default:
         break;
     }
   };
-
-  const activeIndex = tabs.findIndex((tab) => tab.id === activeTabId);
-  const tabStopIndex = activeIndex < 0 ? 0 : activeIndex;
 
   // Press→drag gesture. Selection stays on mousedown (TabItem), so this only
   // adds the reorder: under the movement threshold the press is a plain

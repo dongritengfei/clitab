@@ -1441,7 +1441,9 @@ const TerminalImpl: React.FC<TerminalProps> = ({
 
   // A tab that was hidden gets its box back on activation; ResizeObserver is
   // not guaranteed to fire for a display:none -> block change, so fit directly.
-  // Switching tabs must also move the caret, or keystrokes go to the sidebar.
+  // Switching tabs must also move the caret, or keystrokes go to the sidebar —
+  // unless the switch came from arrow navigation inside the tab list, where
+  // focus has to stay on the active row.
   useEffect(() => {
     const container = containerRef.current;
     if (!isActive || !container) return;
@@ -1451,7 +1453,10 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     }
     if (container.offsetWidth < MIN_SIZE || container.offsetHeight < MIN_SIZE) return;
     fitRef.current?.();
-    termRef.current?.focus();
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement && focused.closest('.tab-list'))) {
+      termRef.current?.focus();
+    }
   }, [isActive]);
 
   // Strip master switch (View ▸ Pinned Input Strip): re-derive visibility.

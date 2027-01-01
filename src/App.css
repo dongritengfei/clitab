@@ -230,7 +230,8 @@ button:focus-visible {
   text-align: center;
 }
 
-.tab-item:hover .tab-close {
+.tab-item:hover .tab-close,
+.tab-item:focus-visible .tab-close {
   opacity: 1;
 }
 

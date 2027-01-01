@@ -103,6 +103,9 @@ const TabListImpl: React.FC<TabListProps> = ({
     }
   };
 
+  const activeIndex = tabs.findIndex((tab) => tab.id === activeTabId);
+  const tabStopIndex = activeIndex < 0 ? 0 : activeIndex;
+
   // Press→drag gesture. Selection stays on mousedown (TabItem), so this only
   // adds the reorder: under the movement threshold the press is a plain
   // click; past it the row follows the pointer and the others give way live.
@@ -237,6 +240,7 @@ const TabListImpl: React.FC<TabListProps> = ({
             index={index}
             count={tabs.length}
             isActive={tab.id === activeTabId}
+            tabbable={index === tabStopIndex}
             isDragging={tab.id === draggingId}
             onClick={onTabActivate}
             onClose={onTabClose}

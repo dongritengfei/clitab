@@ -8,6 +8,8 @@ interface TabItemProps {
   /** Total number of tabs; with index decides the ⌘<number> badge. */
   count: number;
   isActive: boolean;
+  /** Whether this row is the tab list's single Tab stop (roving tabindex). */
+  tabbable: boolean;
   /** Being dragged to a new position (see TabList's press→drag gesture). */
   isDragging?: boolean;
   onClick: (tabId: string) => void;
@@ -81,6 +83,7 @@ const TabItemImpl: React.FC<TabItemProps> = ({
   index,
   count,
   isActive,
+  tabbable,
   isDragging = false,
   onClick,
   onClose,
@@ -176,7 +179,7 @@ const TabItemImpl: React.FC<TabItemProps> = ({
       aria-selected={isActive}
       aria-posinset={index + 1}
       aria-controls={`panel-${tab.id}`}
-      tabIndex={0}
+      tabIndex={tabbable ? 0 : -1}
       // Select on press, like browser tab strips: WKWebView's tap-to-click
       // synthesis intermittently drops the synthesized `click`, which made
       // trackpad taps need a second try. mousedown always arrives.
@@ -193,6 +196,9 @@ const TabItemImpl: React.FC<TabItemProps> = ({
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           onClick(tab.id);
+        } else if (event.key === 'Delete' || event.key === 'Backspace') {
+          event.preventDefault();
+          onClose(tab.id);
         }
       }}
     >
@@ -223,6 +229,7 @@ const TabItemImpl: React.FC<TabItemProps> = ({
       <button
         className="tab-close"
         aria-label={`Close ${tab.title}`}
+        tabIndex={-1}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={() => onClose(tab.id)}
       >

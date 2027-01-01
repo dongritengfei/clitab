@@ -203,6 +203,23 @@ impl TabManager {
         self.registry.get(tab_id)
     }
 
+    /// Where the tab's shell is *right now*: the live cwd of its process, or
+    /// the last OSC 7 report when the process cannot answer (exited tab,
+    /// unsupported platform, deleted directory).
+    pub fn live_cwd(&self, tab_id: &str) -> Option<PathBuf> {
+        let from_process = self
+            .session(tab_id)
+            .ok()
+            .and_then(|session| session.pid())
+            .and_then(super::cwd::live_cwd);
+        from_process.or_else(|| {
+            self.registry
+                .get(tab_id)
+                .map(|record| PathBuf::from(record.cwd))
+                .filter(|path| path.is_dir())
+        })
+    }
+
     /// Recreate the previous run's sidebar (spec Q3/Q6): same tabs, same
     /// order, same titles. The previously-active tab's agent session resumes
     /// right away (spec Q4 hybrid: active auto, the rest lazy on first

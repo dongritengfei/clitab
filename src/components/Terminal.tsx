@@ -11,7 +11,11 @@ import {
   saveTermSnapshot,
 } from '../lib/termSnapshot';
 import { attachSmartCopy } from '../lib/termCopy';
-import { attachLinkCommandModifier, createTerminalLinkProvider } from '../lib/termLinks';
+import {
+  attachLinkCommandModifier,
+  createRelativeLinkResolver,
+  createTerminalLinkProvider,
+} from '../lib/termLinks';
 import {
   attachImeRecovery,
   attachKeyEncoding,
@@ -439,13 +443,14 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     termRef.current = term;
     registerTerm(tabId, term);
     linkModifier = attachLinkCommandModifier(term);
-    const linkProvider = term.registerLinkProvider(
-      createTerminalLinkProvider(
-        term,
-        (event, text) => openTerminalLink(event, text),
-        (event) => linkModifier?.onHover(event)
-      )
+    const relativeResolver = createRelativeLinkResolver(tabId);
+    const relativeLinks = createTerminalLinkProvider(
+      term,
+      (event, text) => openTerminalLink(event, text),
+      (event) => linkModifier?.onHover(event),
+      (candidates) => relativeResolver.resolve(candidates)
     );
+    const linkProvider = term.registerLinkProvider(relativeLinks);
     const serializeAddon = new SerializeAddon();
     term.loadAddon(serializeAddon);
 
@@ -1414,6 +1419,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       detachPaste();
       callbacks.current.detach(tabId);
       linkProvider.dispose();
+      relativeLinks.dispose();
+      relativeResolver.dispose();
       linkModifier.dispose();
       if (fitRef.current === fit) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;

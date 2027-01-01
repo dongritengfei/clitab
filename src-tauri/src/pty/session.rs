@@ -73,6 +73,9 @@ pub struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child_killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    /// The shell process, kept so relative terminal links can resolve against
+    /// its live working directory (`super::cwd::live_cwd`).
+    pid: Option<u32>,
     /// False once the child process is gone.
     running: Arc<AtomicBool>,
     stream: Arc<Mutex<StreamState>>,
@@ -125,6 +128,9 @@ impl PtySession {
         // The master must hold the last handle to the slave side, otherwise the
         // reader never sees EOF when the shell exits.
         drop(pair.slave);
+
+        // Read the pid before the child moves into the exit-watcher thread.
+        let pid = child.process_id();
 
         // The child is already running: if grabbing the reader/writer fails we
         // must not leave an orphaned shell or its rc files behind.
@@ -248,10 +254,16 @@ impl PtySession {
             writer,
             child_killer,
             master,
+            pid,
             running,
             stream,
             integration,
         })
+    }
+
+    /// The shell process id, for reading its live working directory.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     #[allow(clippy::too_many_arguments)]

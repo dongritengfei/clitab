@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import type { IBufferLine, ILink, ILinkProvider, Terminal } from '@xterm/xterm';
 
 export type TermLinkKind = 'url' | 'file';
@@ -16,6 +17,19 @@ const URL_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
 // commonly terminates a path in shell output. `\ ` keeps shell-escaped spaces
 // inside the match.
 const PATH_RE = /(?:~\/|\/)(?:\\ |[^\s"'`<>|])+/g;
+
+// A relative path candidate: a run of path-ish ASCII characters (plus
+// shell-escaped spaces) that ends at prose punctuation, CJK text, quotes and
+// brackets. A run is only a *candidate* — it becomes a link once the backend
+// confirms it exists under the tab's working directory.
+const REL_RUN_RE = /(?:\\ |[A-Za-z0-9@+\-_./])+/g;
+// The last segment must read as a filename whose extension dot is not its
+// first character: keeps `README.md` and `.eslintrc.json`, drops `.claude`,
+// `.qoder`, `.git`, `node_modules/.bin`, `f2cba46`, `v0.10.0`, `shift+tab`
+// and `and/or`.
+const LAST_SEGMENT_RE = /^.+\.[A-Za-z][A-Za-z0-9]{0,7}$/;
+const MAX_SEGMENTS = 8;
+const MAX_CANDIDATES = 48;
 
 /** Characters that can legally precede an absolute path in a line of text.
  * Anything else (letters, digits, dots, `-`, `~`, `/`, `\`) means the slash is
@@ -77,6 +91,80 @@ export function findTermLinks(text: string): TermLinkMatch[] {
   }
 
   return matches.sort((a, b) => a.start - b.start);
+}
+
+export interface RelativeCandidate {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** Offsets of the `/`-separated segments of `run`, empty ones dropped. A `/`
+ * can never be escaped inside a run: `\` only enters through `\ `. */
+function splitSegments(run: string): Array<[number, number]> {
+  const segments: Array<[number, number]> = [];
+  let start = 0;
+  for (let i = 0; i <= run.length; i++) {
+    if (i !== run.length && run[i] !== '/') continue;
+    if (i > start) segments.push([start, i]);
+    start = i + 1;
+  }
+  return segments;
+}
+
+/**
+ * Every span of `text` that could be a relative path, including the
+ * `/`-joined sub-ranges of a longer run: prose writes
+ * `README.md/README.zh-CN.md`, and when that whole token is not a real path
+ * each side may still be one. `taken` holds the spans already claimed by URLs
+ * and absolute paths, which keep their unchecked behavior.
+ */
+function findRelativeCandidates(
+  text: string,
+  taken: Array<[number, number]>
+): RelativeCandidate[] {
+  const candidates: RelativeCandidate[] = [];
+  for (const match of text.matchAll(REL_RUN_RE)) {
+    const runStart = match.index ?? 0;
+    const run = match[0];
+    if (run.startsWith('/')) continue;
+    const segments = splitSegments(run);
+    if (segments.length === 0 || segments.length > MAX_SEGMENTS) continue;
+    for (let i = 0; i < segments.length; i++) {
+      for (let j = i; j < segments.length; j++) {
+        const from = segments[i]?.[0] ?? 0;
+        const to = segments[j]?.[1] ?? run.length;
+        const candidate = trimTrailingPunctuation(run.slice(from, to));
+        const lastSegment = candidate.slice(candidate.lastIndexOf('/') + 1);
+        if (!LAST_SEGMENT_RE.test(lastSegment)) continue;
+        const start = runStart + from;
+        const end = start + candidate.length;
+        if (taken.some(([s, e]) => start < e && end > s)) continue;
+        candidates.push({ start, end, text: candidate });
+      }
+    }
+    if (candidates.length >= MAX_CANDIDATES) break;
+  }
+  return candidates.slice(0, MAX_CANDIDATES);
+}
+
+/**
+ * The resolved candidates that do not overlap a longer one, so an existing
+ * whole path wins over the segments inside it while a prose-joined token falls
+ * back to its parts.
+ */
+function selectRelativeLinks(
+  candidates: RelativeCandidate[],
+  resolved: Map<string, string>
+): RelativeCandidate[] {
+  const hits = candidates.filter((candidate) => resolved.has(candidate.text));
+  hits.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+  const picked: RelativeCandidate[] = [];
+  for (const candidate of hits) {
+    if (picked.some((p) => candidate.start < p.end && candidate.end > p.start)) continue;
+    picked.push(candidate);
+  }
+  return picked.sort((a, b) => a.start - b.start);
 }
 
 interface CellText {
@@ -296,39 +384,143 @@ function buildLinkChain(term: Terminal, bufferLineNumber: number): CellText {
   return combineChain(term, chain);
 }
 
+export interface TerminalLinkProvider extends ILinkProvider {
+  dispose(): void;
+}
+
 export function createTerminalLinkProvider(
   term: Terminal,
   activate: (event: MouseEvent, text: string, kind: TermLinkKind) => void,
-  onHover?: (event: MouseEvent) => void
-): ILinkProvider {
+  onHover?: (event: MouseEvent) => void,
+  resolveRelative?: (candidates: string[]) => Promise<Map<string, string>>
+): TerminalLinkProvider {
+  let disposed = false;
+
+  const toLink = (
+    match: TermLinkMatch,
+    target: string,
+    cells: CellText,
+    bufferLineNumber: number
+  ): ILink => {
+    const startCodeUnit = match.start;
+    const endCodeUnit = match.end - 1;
+    const startColumn = cells.columns[startCodeUnit] ?? 0;
+    const endColumn = cells.columns[endCodeUnit] ?? startColumn;
+    const endWidth = cells.widths[endCodeUnit] ?? 1;
+    return {
+      range: {
+        start: { x: startColumn + 1, y: cells.lineNumbers[startCodeUnit] ?? bufferLineNumber },
+        end: { x: endColumn + endWidth, y: cells.lineNumbers[endCodeUnit] ?? bufferLineNumber },
+      },
+      text: match.text,
+      // Decorations are enabled by attachLinkCommandModifier only while ⌘
+      // is held, so hover alone leaves the text untouched.
+      decorations: { pointerCursor: false, underline: false },
+      activate: (event) => activate(event, target, match.kind),
+      hover: (event) => onHover?.(event),
+    };
+  };
+
   return {
     provideLinks(bufferLineNumber, callback) {
-      const { text, lineNumbers, columns, widths } = buildLinkChain(term, bufferLineNumber);
-      const matches = findTermLinks(text);
-      if (matches.length === 0) {
-        callback(undefined);
+      const cells = buildLinkChain(term, bufferLineNumber);
+      const base = findTermLinks(cells.text);
+      const relative = resolveRelative
+        ? findRelativeCandidates(
+            cells.text,
+            base.map((match) => [match.start, match.end] as [number, number])
+          )
+        : [];
+
+      const emit = (resolved: Map<string, string>) => {
+        if (disposed) return;
+        const entries: Array<{ match: TermLinkMatch; target: string }> = [
+          ...base.map((match) => ({ match, target: match.text })),
+          ...selectRelativeLinks(relative, resolved).map((candidate) => ({
+            match: {
+              start: candidate.start,
+              end: candidate.end,
+              text: candidate.text,
+              kind: 'file' as const,
+            },
+            target: resolved.get(candidate.text) ?? candidate.text,
+          })),
+        ].sort((a, b) => a.match.start - b.match.start);
+        callback(
+          entries.length === 0
+            ? undefined
+            : entries.map(({ match, target }) => toLink(match, target, cells, bufferLineNumber))
+        );
+      };
+
+      if (!resolveRelative || relative.length === 0) {
+        emit(new Map());
         return;
       }
-      const links: ILink[] = matches.map((match) => {
-        const startCodeUnit = match.start;
-        const endCodeUnit = match.end - 1;
-        const startColumn = columns[startCodeUnit] ?? 0;
-        const endColumn = columns[endCodeUnit] ?? startColumn;
-        const endWidth = widths[endCodeUnit] ?? 1;
-        return {
-          range: {
-            start: { x: startColumn + 1, y: lineNumbers[startCodeUnit] ?? bufferLineNumber },
-            end: { x: endColumn + endWidth, y: lineNumbers[endCodeUnit] ?? bufferLineNumber },
-          },
-          text: match.text,
-          // Decorations are enabled by attachLinkCommandModifier only while ⌘
-          // is held, so hover alone leaves the text untouched.
-          decorations: { pointerCursor: false, underline: false },
-          activate: (event) => activate(event, match.text, match.kind),
-          hover: (event) => onHover?.(event),
-        };
-      });
-      callback(links);
+      const unique = [...new Set(relative.map((candidate) => candidate.text))];
+      void resolveRelative(unique).then(emit, () => emit(new Map()));
+    },
+    dispose() {
+      disposed = true;
+    },
+  };
+}
+
+const RESOLVE_TTL_MS = 1000;
+const RESOLVE_CACHE_LIMIT = 256;
+
+export interface RelativeLinkResolver {
+  resolve(candidates: string[]): Promise<Map<string, string>>;
+  dispose(): void;
+}
+
+/**
+ * Ask the backend which candidates exist under the tab's live working
+ * directory. Results are cached per `cwd` + candidate for a second: hovering
+ * re-asks the provider on every cell change, while a `cd` must still be picked
+ * up promptly.
+ */
+export function createRelativeLinkResolver(tabId: string): RelativeLinkResolver {
+  const cache = new Map<string, { path: string | null; at: number }>();
+  let cwd: string | null = null;
+
+  const remember = (key: string, path: string | null) => {
+    cache.set(key, { path, at: Date.now() });
+    if (cache.size > RESOLVE_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  };
+
+  return {
+    async resolve(candidates) {
+      const now = Date.now();
+      if (cwd !== null) {
+        const entries = candidates.map((candidate) => cache.get(`${cwd}\n${candidate}`));
+        if (entries.every((entry) => entry !== undefined && now - entry.at < RESOLVE_TTL_MS)) {
+          const hits = new Map<string, string>();
+          candidates.forEach((candidate, index) => {
+            const path = entries[index]?.path;
+            if (path) hits.set(candidate, path);
+          });
+          return hits;
+        }
+      }
+      const response = await invoke<{ cwd: string; resolved: Record<string, string> }>(
+        'resolve_terminal_links',
+        { tabId, candidates }
+      );
+      if (response.cwd !== cwd) {
+        cache.clear();
+        cwd = response.cwd;
+      }
+      for (const candidate of candidates) {
+        remember(`${response.cwd}\n${candidate}`, response.resolved[candidate] ?? null);
+      }
+      return new Map(Object.entries(response.resolved));
+    },
+    dispose() {
+      cache.clear();
     },
   };
 }

@@ -17,6 +17,7 @@ use pty::manager::{ManagerError, TabManager};
 use pty::registry::TabRecord;
 use serde::{Deserialize, Serialize};
 use status::{Notice, TabStatus};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Listener, Manager, RunEvent, State, WindowEvent};
@@ -194,6 +195,36 @@ fn set_input_strip_checked(enabled: bool) {
 #[tauri::command]
 fn open_terminal_link(target: String) -> Result<(), String> {
     services::open_terminal_link(&target)
+}
+
+/// Relative path candidates seen in a tab's terminal, resolved against the
+/// shell's live working directory. Only the ones that exist come back, keyed
+/// by the candidate string the renderer sent; `cwd` lets the renderer cache
+/// per directory. The filesystem lookups run off the UI thread.
+#[derive(Debug, Serialize)]
+struct ResolvedLinks {
+    cwd: String,
+    resolved: HashMap<String, String>,
+}
+
+#[tauri::command]
+async fn resolve_terminal_links(
+    state: State<'_, AppState>,
+    tab_id: String,
+    candidates: Vec<String>,
+) -> Result<ResolvedLinks, String> {
+    let manager = state.tab_manager.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cwd = manager
+            .live_cwd(&tab_id)
+            .ok_or_else(|| format!("{TAB_GONE}{tab_id}"))?;
+        Ok(ResolvedLinks {
+            cwd: cwd.to_string_lossy().into_owned(),
+            resolved: services::resolve_relative_links(&cwd, &candidates),
+        })
+    })
+    .await
+    .map_err(|err| format!("link resolve failed: {err}"))?
 }
 
 #[tauri::command]
@@ -434,6 +465,7 @@ pub fn run() {
             session_history,
             set_input_strip_checked,
             open_terminal_link,
+            resolve_terminal_links,
             paste::clipboard_paste,
             paste::copy_text,
             hooks::check_hooks,

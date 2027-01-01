@@ -2,6 +2,7 @@
 //! service (NSServices, macOS only) and the delayed startup that lets a
 //! cold launch land directly in the requested folder.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::osc::percent_decode;
@@ -213,6 +214,40 @@ fn file_path_candidates(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// How many candidates one resolve request may carry; a single terminal line
+/// stays far below this, and the cap keeps a hostile buffer from turning a
+/// hover into thousands of stat calls.
+const MAX_RELATIVE_CANDIDATES: usize = 64;
+const MAX_RELATIVE_CANDIDATE_LEN: usize = 512;
+
+/// Resolve relative path candidates against `cwd`, keeping only the ones that
+/// exist. Keys are the candidate strings exactly as sent; values are absolute
+/// paths the renderer can hand to `open_terminal_link` (which deliberately
+/// refuses relative targets). Absolute/`~` candidates are skipped: those keep
+/// the unchecked behavior of an absolute link.
+pub fn resolve_relative_links(cwd: &Path, candidates: &[String]) -> HashMap<String, String> {
+    let mut resolved = HashMap::new();
+    for raw in candidates.iter().take(MAX_RELATIVE_CANDIDATES) {
+        let candidate = raw.trim();
+        if candidate.is_empty()
+            || candidate.len() > MAX_RELATIVE_CANDIDATE_LEN
+            || candidate.contains('\0')
+            || candidate.starts_with('/')
+            || candidate.starts_with('~')
+        {
+            continue;
+        }
+        let hit = file_path_candidates(candidate)
+            .into_iter()
+            .map(|variant| cwd.join(variant))
+            .find(|path| path.exists());
+        if let Some(path) = hit.and_then(|path| path.to_str().map(str::to_string)) {
+            resolved.insert(raw.clone(), path);
+        }
+    }
+    resolved
+}
+
 fn launch_with_default_app(target: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = {
@@ -376,6 +411,67 @@ mod tests {
         assert!(open_terminal_link("javascript:alert(1)").is_err());
         assert!(open_terminal_link("relative/file.ts").is_err());
         assert!(open_terminal_link("/clitab-no-such/file.ts").is_err());
+    }
+
+    #[test]
+    fn relative_candidates_resolve_only_when_they_exist() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resolved = resolve_relative_links(
+            cwd,
+            &[
+                "Cargo.toml".to_string(),
+                "src/lib.rs".to_string(),
+                "src/no-such-file.ts".to_string(),
+                "README.md/README.zh-CN.md".to_string(),
+            ],
+        );
+        assert_eq!(
+            resolved.get("Cargo.toml").map(String::as_str),
+            cwd.join("Cargo.toml").to_str()
+        );
+        assert_eq!(
+            resolved.get("src/lib.rs").map(String::as_str),
+            cwd.join("src/lib.rs").to_str()
+        );
+        assert!(!resolved.contains_key("src/no-such-file.ts"));
+        assert!(!resolved.contains_key("README.md/README.zh-CN.md"));
+    }
+
+    #[test]
+    fn relative_candidates_reject_what_is_not_relative() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resolved = resolve_relative_links(
+            cwd,
+            &[
+                "/etc/hosts".to_string(),
+                "~/notes.txt".to_string(),
+                "  ".to_string(),
+                "a\0b".to_string(),
+                "x".repeat(MAX_RELATIVE_CANDIDATE_LEN + 1),
+            ],
+        );
+        assert!(resolved.is_empty(), "{resolved:?}");
+    }
+
+    #[test]
+    fn relative_candidates_may_leave_the_cwd() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resolved = resolve_relative_links(cwd, &["../src-tauri/Cargo.toml".to_string()]);
+        assert_eq!(
+            resolved.get("../src-tauri/Cargo.toml").map(String::as_str),
+            cwd.join("../src-tauri/Cargo.toml").to_str()
+        );
+    }
+
+    #[test]
+    fn relative_candidates_handle_escaped_spaces() {
+        let dir = std::env::temp_dir().join("clitab-relative-escape");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.ts");
+        std::fs::write(&file, b"x").unwrap();
+        let resolved = resolve_relative_links(&dir, &["a\\ b.ts".to_string()]);
+        assert_eq!(resolved.get("a\\ b.ts").map(String::as_str), file.to_str());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

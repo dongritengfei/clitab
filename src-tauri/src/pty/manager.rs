@@ -175,6 +175,14 @@ impl TabManager {
         self.registry.clear_notice(tab_id);
     }
 
+    /// The renderer cycled onto this tab (Ctrl+Tab): reading it counts as the
+    /// answer, so it leaves the triage queue — registry, renderer mirror and
+    /// Dock badge alike. Unknown tabs and tabs that were not waiting are
+    /// silent no-ops (`attention::respond` guards the transition).
+    pub fn ack_waiting(&self, tab_id: &str) {
+        crate::attention::respond(&self.app, &self.registry, tab_id);
+    }
+
     pub fn list_tabs(&self) -> Vec<TabRecord> {
         self.registry.list()
     }

@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Tab } from '../types';
 import { TabItem } from './TabItem';
@@ -60,9 +60,10 @@ const TabListImpl: React.FC<TabListProps> = ({
   onReorderRef.current = onReorder;
   const [draggingId, setDraggingId] = useState<string | null>(null);
 
-  // Arrow/Tab navigation inside the tablist: activate and move focus in one
-  // step, cycling through the tabs (wrapping at both ends), which is what a
-  // vertical tablist is expected to do.
+  // Arrow navigation inside the tablist: activate and move focus in one step,
+  // cycling through the tabs (wrapping at both ends), which is what a vertical
+  // tablist is expected to do. Tab itself stays the browser's own focus
+  // traversal; switching tabs from anywhere is Ctrl+Tab (App.tsx).
   const focusTab = useCallback(
     (index: number) => {
       const count = tabs.length;
@@ -100,14 +101,23 @@ const TabListImpl: React.FC<TabListProps> = ({
         event.preventDefault();
         focusTab(tabs.length - 1);
         break;
-      case 'Tab':
-        event.preventDefault();
-        focusTab(tabStopIndex + (event.shiftKey ? -1 : 1));
-        break;
       default:
         break;
     }
   };
+
+  // Keep the roving focus on the active row: a switch made while focus is in
+  // the list (Ctrl+Tab, ⌘1…9) must not strand it on a row that is no longer
+  // the tab stop.
+  useEffect(() => {
+    const items = itemsRef.current;
+    if (!items || !activeTabId) return;
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement && items.contains(focused))) return;
+    items
+      .querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeTabId)}"]`)
+      ?.focus();
+  }, [activeTabId]);
 
   // Press→drag gesture. Selection stays on mousedown (TabItem), so this only
   // adds the reorder: under the movement threshold the press is a plain

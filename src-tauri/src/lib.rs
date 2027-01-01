@@ -240,6 +240,15 @@ fn ack_tab_notice(state: State<'_, AppState>, tab_id: String) -> Result<(), Stri
     Ok(())
 }
 
+/// The user cycled onto this tab with Ctrl+Tab: seeing it counts as reading
+/// it, so its waiting marker goes out. Never errors on an unknown tab — a
+/// stale ack is harmless (same contract as `ack_tab_notice`).
+#[tauri::command]
+fn ack_tab_waiting(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+    state.tab_manager.ack_waiting(&tab_id);
+    Ok(())
+}
+
 /// The renderer switched tabs. Never errors on an unknown tab: a stale
 /// report is harmless (same contract as `ack_tab_notice`). The registry
 /// persist touches the disk, so run it on a blocking pool thread instead of
@@ -460,6 +469,7 @@ pub fn run() {
             detach_tab,
             has_active_process,
             ack_tab_notice,
+            ack_tab_waiting,
             set_active_tab,
             resume_tab,
             session_history,

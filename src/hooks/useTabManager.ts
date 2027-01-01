@@ -137,6 +137,10 @@ export interface TabManagerState {
   closeActiveTab: () => Promise<void>;
   switchTab: (tabId: string) => void;
   selectTabByIndex: (index: number) => void;
+  /** Ctrl+Tab / Ctrl+Shift+Tab: move `step` tabs from the active one, wrapping
+   * at both ends. Arriving this way counts as reading the tab, so its waiting
+   * marker is cleared (locally and in the backend registry). */
+  cycleTab: (step: number) => void;
   /** Move a tab to `toIndex` (remove-then-insert). Local order updates
    * immediately; `persist` also writes the arrangement to the registry, so a
    * webview reload restores the user's order. */
@@ -566,6 +570,29 @@ export function useTabManager(): TabManagerState {
     (index: number) => {
       const tab = tabsRef.current[index];
       if (tab) switchTab(tab.id);
+    },
+    [switchTab]
+  );
+
+  // Ctrl+Tab / Ctrl+Shift+Tab: next / previous tab, wrapping at both ends.
+  // Landing on a tab this way means the user read it, so its waiting marker
+  // goes out — here and in the registry, which owns the Dock badge. A lone
+  // tab is a no-op: nothing to switch to, nothing to acknowledge.
+  const cycleTab = useCallback(
+    (step: number) => {
+      const list = tabsRef.current;
+      const active = list.findIndex((tab) => tab.id === activeTabRef.current);
+      if (active === -1) return;
+      const target = list[(active + step + list.length) % list.length];
+      if (!target || target.id === activeTabRef.current) return;
+      switchTab(target.id);
+      if (!target.waiting) return;
+      void invoke('ack_tab_waiting', { tabId: target.id }).catch(() => {
+        /* the tab may already be gone */
+      });
+      setTabs((prev) =>
+        prev.map((tab) => (tab.id === target.id ? { ...tab, waiting: false } : tab))
+      );
     },
     [switchTab]
   );
@@ -1330,6 +1357,7 @@ export function useTabManager(): TabManagerState {
     closeActiveTab,
     switchTab,
     selectTabByIndex,
+    cycleTab,
     reorderTab,
     attachTab,
     detachTab,

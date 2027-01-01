@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { SearchBar } from './components/SearchBar';
 import { TabList } from './components/TabList';
 import { Terminal } from './components/Terminal';
@@ -16,10 +16,12 @@ const NO_EVENTS: TimelineEvent[] = [];
 
 /* The zero-tab shortcut sheet. Mirrors the native menu (src-tauri/src/menu.rs)
    and the wiki's Shortcuts page — update all three together. Display only:
-   the menu owns the actual bindings, nothing here handles keys. */
+   apart from ⌃Tab, which the renderer handles below, the menu owns the actual
+   bindings and nothing here handles keys. */
 const SHORTCUTS: ReadonlyArray<readonly [keys: string, action: string]> = [
   ['⌘T', 'New tab'],
   ['⌘W', 'Close tab (asks first if a process is running)'],
+  ['⌃Tab / ⌃⇧Tab', 'Next / previous tab'],
   ['⌘J', 'Jump to the next tab waiting for input'],
   ['⌘1 … ⌘8', 'Jump to tab 1–8'],
   ['⌘9', 'Jump to the last tab'],
@@ -58,6 +60,7 @@ function App() {
     createTab,
     closeTab,
     switchTab,
+    cycleTab,
     reorderTab,
     attachTab,
     detachTab,
@@ -196,6 +199,21 @@ function App() {
     },
     [switchTab]
   );
+
+  // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs from anywhere in the window — above
+  // all from the terminal, where xterm would otherwise forward the key to the
+  // PTY. Capture phase on the window plus stopPropagation keeps xterm (and
+  // every other descendant listener) from ever seeing it.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || !event.ctrlKey || event.metaKey || event.altKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cycleTab(event.shiftKey ? -1 : 1);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [cycleTab]);
 
   // Stable callback keeps TimelinePanel/TimelineRow memoization effective
   // while typing or streaming output.

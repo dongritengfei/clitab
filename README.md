@@ -58,9 +58,10 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
 - **TUI-aware copy** — selecting across a hard-wrapped agent paragraph puts
   the logical line back together instead of adding a newline per visual row;
   real line breaks, lists and blank lines are preserved.
-- **Clickable links** — `http(s)` URLs open in your browser; absolute and
-  `~/` file paths (with optional `:line[:col]`) open in the default app.
-  Links stay clickable across soft-wrapped and hard-wrapped rows.
+- **Clickable links** — hold `⌘` while hovering a link to underline it and
+  click to open: `http(s)` URLs open in your browser; absolute and `~/` file
+  paths (with optional `:line[:col]`) open in the default app. Links stay
+  clickable across soft-wrapped and hard-wrapped rows.
 - **Check for updates** — clitab checks GitHub Releases at launch; when a
   newer version is available, an update button appears in the top-right
   corner. One click downloads the matching DMG with a progress indicator and

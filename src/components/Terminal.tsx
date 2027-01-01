@@ -11,7 +11,7 @@ import {
   saveTermSnapshot,
 } from '../lib/termSnapshot';
 import { attachSmartCopy } from '../lib/termCopy';
-import { createTerminalLinkProvider } from '../lib/termLinks';
+import { attachLinkCommandModifier, createTerminalLinkProvider } from '../lib/termLinks';
 import {
   attachImeRecovery,
   attachKeyEncoding,
@@ -82,7 +82,8 @@ interface TerminalProps {
 /** Below this the container is hidden (or mid-animation) and cannot be measured. */
 const MIN_SIZE = 10;
 
-function openTerminalLink(target: string): void {
+function openTerminalLink(event: MouseEvent, target: string): void {
+  if (!event.metaKey) return;
   void invoke('open_terminal_link', { target }).catch((err) => {
     console.warn('failed to open terminal link', target, err);
   });
@@ -404,6 +405,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     };
     clearHiddenFitTimer();
 
+    let linkModifier: ReturnType<typeof attachLinkCommandModifier> | null = null;
     const term = new XTerm({
       // registerDecoration (the timeline jump highlight) is proposed API;
       // without this flag the call throws instead of returning a decoration.
@@ -425,7 +427,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       // OSC 8 hyperlinks; the backend routes http(s) to the browser and file
       // paths to the default application (and rejects other schemes).
       linkHandler: {
-        activate: (_event, text) => openTerminalLink(text),
+        activate: (event, text) => openTerminalLink(event, text),
+        hover: (event) => linkModifier?.onHover(event),
         allowNonHttpProtocols: true,
       },
     });
@@ -435,8 +438,13 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     term.open(container);
     termRef.current = term;
     registerTerm(tabId, term);
+    linkModifier = attachLinkCommandModifier(term);
     const linkProvider = term.registerLinkProvider(
-      createTerminalLinkProvider(term, (text) => openTerminalLink(text))
+      createTerminalLinkProvider(
+        term,
+        (event, text) => openTerminalLink(event, text),
+        (event) => linkModifier?.onHover(event)
+      )
     );
     const serializeAddon = new SerializeAddon();
     term.loadAddon(serializeAddon);
@@ -1406,6 +1414,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       detachPaste();
       callbacks.current.detach(tabId);
       linkProvider.dispose();
+      linkModifier.dispose();
       if (fitRef.current === fit) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;
       unregisterTerm(tabId, term);

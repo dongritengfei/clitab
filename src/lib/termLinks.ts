@@ -298,7 +298,8 @@ function buildLinkChain(term: Terminal, bufferLineNumber: number): CellText {
 
 export function createTerminalLinkProvider(
   term: Terminal,
-  activate: (text: string, kind: TermLinkKind) => void
+  activate: (event: MouseEvent, text: string, kind: TermLinkKind) => void,
+  onHover?: (event: MouseEvent) => void
 ): ILinkProvider {
   return {
     provideLinks(bufferLineNumber, callback) {
@@ -320,11 +321,73 @@ export function createTerminalLinkProvider(
             end: { x: endColumn + endWidth, y: lineNumbers[endCodeUnit] ?? bufferLineNumber },
           },
           text: match.text,
-          decorations: { pointerCursor: true, underline: true },
-          activate: () => activate(match.text, match.kind),
+          // Decorations are enabled by attachLinkCommandModifier only while ⌘
+          // is held, so hover alone leaves the text untouched.
+          decorations: { pointerCursor: false, underline: false },
+          activate: (event) => activate(event, match.text, match.kind),
+          hover: (event) => onHover?.(event),
         };
       });
       callback(links);
+    },
+  };
+}
+
+export interface LinkCommandModifier {
+  /** Re-evaluate the hovered link when it appears under the pointer. */
+  onHover(event: MouseEvent): void;
+  dispose(): void;
+}
+
+/**
+ * Terminal links become underlined and clickable only while ⌘ is held. xterm
+ * turns decorations on as soon as the pointer enters a link and installs the
+ * decoration accessors right after the hover callback, so re-apply the
+ * modifier state as soon as it changes (before the next paint).
+ */
+export function attachLinkCommandModifier(term: Terminal): LinkCommandModifier {
+  let held = false;
+
+  const sync = () => {
+    const link = (
+      term as unknown as {
+        _core?: { linkifier?: { currentLink?: { link: ILink } } };
+      }
+    )._core?.linkifier?.currentLink?.link;
+    if (!link?.decorations) return;
+    link.decorations.underline = held;
+    link.decorations.pointerCursor = held;
+  };
+
+  const setHeld = (value: boolean) => {
+    if (held === value) return;
+    held = value;
+    sync();
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Meta' || event.metaKey) setHeld(true);
+  };
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (event.key === 'Meta' || !event.metaKey) setHeld(false);
+  };
+  const onBlur = () => setHeld(false);
+
+  const onHover = (event: MouseEvent) => {
+    held = event.metaKey;
+    queueMicrotask(sync);
+  };
+
+  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('keyup', onKeyUp, true);
+  window.addEventListener('blur', onBlur);
+
+  return {
+    onHover,
+    dispose: () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
     },
   };
 }

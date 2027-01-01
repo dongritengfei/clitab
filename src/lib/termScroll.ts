@@ -1,4 +1,5 @@
 import type { Terminal as XTerm } from '@xterm/xterm';
+import { clamp } from './num';
 
 const programmaticUntil = new WeakMap<XTerm, number>();
 const PROGRAMMATIC_WINDOW_MS = 120;
@@ -22,9 +23,14 @@ type CoreInternals = {
       device?: { cell?: { height?: number } };
     };
   };
+  linkifier?: {
+    currentLink?: {
+      link?: { decorations?: { underline?: boolean; pointerCursor?: boolean } };
+    };
+  };
 };
 
-function getCore(term: XTerm): CoreInternals | undefined {
+export function getCore(term: XTerm): CoreInternals | undefined {
   return (term as unknown as { _core?: CoreInternals })._core;
 }
 
@@ -54,14 +60,12 @@ export function contentBottomY(term: XTerm): number {
       break;
     }
   }
-  return Math.max(0, Math.min(buffer.baseY, lastUsed - rows + 1));
+  return clamp(lastUsed - rows + 1, 0, buffer.baseY);
 }
 
 /** Whether the viewport is at the real content bottom (see contentBottomY). */
 export function isAtBottom(term: XTerm): boolean {
-  const buffer = term.buffer.active;
-  if (buffer.type === 'alternate') return buffer.viewportY >= buffer.baseY;
-  return buffer.viewportY >= contentBottomY(term);
+  return term.buffer.active.viewportY >= contentBottomY(term);
 }
 
 /**
@@ -166,10 +170,7 @@ export function reattachContentBottom(term: XTerm): void {
 
 /** Jump to the tail and resume following, immediately (see scrollBuffer). */
 export function scrollToBottomNow(term: XTerm): void {
-  markProgrammatic(term);
-  const target = contentBottomY(term);
-  syncContentScrollHeight(term, target);
-  setViewportY(term, target, true);
+  scrollToLineNow(term, Infinity);
 }
 
 /** Jump to the top of the scrollback, immediately (see scrollBuffer). */
@@ -185,7 +186,7 @@ export function scrollLinesNow(term: XTerm, amount: number): void {
   const buffer = term.buffer.active;
   const maxY = contentBottomY(term);
   syncContentScrollHeight(term, maxY);
-  const target = Math.max(0, Math.min(buffer.viewportY + amount, maxY));
+  const target = clamp(buffer.viewportY + amount, 0, maxY);
   setViewportY(term, target, target >= maxY);
 }
 
@@ -204,6 +205,6 @@ export function scrollToLineNow(
   markProgrammatic(term);
   const maxY = contentBottomY(term);
   syncContentScrollHeight(term, maxY);
-  const target = Math.max(0, Math.min(line, maxY));
+  const target = clamp(line, 0, maxY);
   setViewportY(term, target, !(detached || target < maxY));
 }

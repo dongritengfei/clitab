@@ -130,11 +130,11 @@ pub fn open_terminal_link(raw: &str) -> Result<(), String> {
     if let Some(path) = file_url_path(target) {
         return open_file_path(&path);
     }
-    if !(target.starts_with('/') || target.starts_with('~')) {
+    if !is_absolute_or_home(target) {
         return Err(format!("unsupported link: {target}"));
     }
     let candidates = file_path_candidates(target);
-    let Some(path) = candidates.iter().find(|p| p.exists()) else {
+    let Some(path) = first_existing(&candidates) else {
         return Err(format!("path does not exist: {}", candidates[0].display()));
     };
     open_file_path(path)
@@ -214,6 +214,14 @@ fn file_path_candidates(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn is_absolute_or_home(target: &str) -> bool {
+    target.starts_with('/') || target.starts_with('~')
+}
+
+fn first_existing(candidates: &[PathBuf]) -> Option<&PathBuf> {
+    candidates.iter().find(|path| path.exists())
+}
+
 /// How many candidates one resolve request may carry; a single terminal line
 /// stays far below this, and the cap keeps a hostile buffer from turning a
 /// hover into thousands of stat calls.
@@ -232,16 +240,17 @@ pub fn resolve_relative_links(cwd: &Path, candidates: &[String]) -> HashMap<Stri
         if candidate.is_empty()
             || candidate.len() > MAX_RELATIVE_CANDIDATE_LEN
             || candidate.contains('\0')
-            || candidate.starts_with('/')
-            || candidate.starts_with('~')
+            || is_absolute_or_home(candidate)
         {
             continue;
         }
-        let hit = file_path_candidates(candidate)
+        let variants: Vec<PathBuf> = file_path_candidates(candidate)
             .into_iter()
             .map(|variant| cwd.join(variant))
-            .find(|path| path.exists());
-        if let Some(path) = hit.and_then(|path| path.to_str().map(str::to_string)) {
+            .collect();
+        if let Some(path) =
+            first_existing(&variants).and_then(|path| path.to_str().map(str::to_string))
+        {
             resolved.insert(raw.clone(), path);
         }
     }

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { IBufferLine, ILink, ILinkProvider, Terminal } from '@xterm/xterm';
+import { getCore } from './termScroll';
 
 export type TermLinkKind = 'url' | 'file';
 
@@ -10,6 +11,15 @@ export interface TermLinkMatch {
   end: number;
   text: string;
   kind: TermLinkKind;
+}
+
+/** Half-open span overlap, shared by every link and candidate filter. */
+function overlaps(
+  spans: ReadonlyArray<{ start: number; end: number }>,
+  start: number,
+  end: number
+): boolean {
+  return spans.some((span) => start < span.end && end > span.start);
 }
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
@@ -69,15 +79,16 @@ function trimTrailingPunctuation(text: string): string {
  */
 export function findTermLinks(text: string): TermLinkMatch[] {
   const matches: TermLinkMatch[] = [];
-  const urlSpans: Array<[number, number]> = [];
+  const urls: TermLinkMatch[] = [];
 
   for (const m of text.matchAll(URL_RE)) {
     const trimmed = trimTrailingPunctuation(m[0]);
     if (!trimmed) continue;
     const start = m.index ?? 0;
     const end = start + trimmed.length;
-    matches.push({ start, end, text: trimmed, kind: 'url' });
-    urlSpans.push([start, end]);
+    const match: TermLinkMatch = { start, end, text: trimmed, kind: 'url' };
+    matches.push(match);
+    urls.push(match);
   }
 
   for (const m of text.matchAll(PATH_RE)) {
@@ -86,17 +97,11 @@ export function findTermLinks(text: string): TermLinkMatch[] {
     const trimmed = trimTrailingPunctuation(m[0]);
     if (trimmed === '/' || trimmed === '~/') continue;
     const end = start + trimmed.length;
-    if (urlSpans.some(([s, e]) => start < e && end > s)) continue;
+    if (overlaps(urls, start, end)) continue;
     matches.push({ start, end, text: trimmed, kind: 'file' });
   }
 
   return matches.sort((a, b) => a.start - b.start);
-}
-
-export interface RelativeCandidate {
-  start: number;
-  end: number;
-  text: string;
 }
 
 /** Offsets of the `/`-separated segments of `run`, empty ones dropped. A `/`
@@ -121,9 +126,9 @@ function splitSegments(run: string): Array<[number, number]> {
  */
 function findRelativeCandidates(
   text: string,
-  taken: Array<[number, number]>
-): RelativeCandidate[] {
-  const candidates: RelativeCandidate[] = [];
+  taken: ReadonlyArray<{ start: number; end: number }>
+): TermLinkMatch[] {
+  const candidates: TermLinkMatch[] = [];
   for (const match of text.matchAll(REL_RUN_RE)) {
     const runStart = match.index ?? 0;
     const run = match[0];
@@ -139,8 +144,8 @@ function findRelativeCandidates(
         if (!LAST_SEGMENT_RE.test(lastSegment)) continue;
         const start = runStart + from;
         const end = start + candidate.length;
-        if (taken.some(([s, e]) => start < e && end > s)) continue;
-        candidates.push({ start, end, text: candidate });
+        if (overlaps(taken, start, end)) continue;
+        candidates.push({ start, end, text: candidate, kind: 'file' });
       }
     }
     if (candidates.length >= MAX_CANDIDATES) break;
@@ -154,14 +159,14 @@ function findRelativeCandidates(
  * back to its parts.
  */
 function selectRelativeLinks(
-  candidates: RelativeCandidate[],
+  candidates: TermLinkMatch[],
   resolved: Map<string, string>
-): RelativeCandidate[] {
+): TermLinkMatch[] {
   const hits = candidates.filter((candidate) => resolved.has(candidate.text));
   hits.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
-  const picked: RelativeCandidate[] = [];
+  const picked: TermLinkMatch[] = [];
   for (const candidate of hits) {
-    if (picked.some((p) => candidate.start < p.end && candidate.end > p.start)) continue;
+    if (overlaps(picked, candidate.start, candidate.end)) continue;
     picked.push(candidate);
   }
   return picked.sort((a, b) => a.start - b.start);
@@ -425,27 +430,19 @@ export function createTerminalLinkProvider(
     provideLinks(bufferLineNumber, callback) {
       const cells = buildLinkChain(term, bufferLineNumber);
       const base = findTermLinks(cells.text);
-      const relative = resolveRelative
-        ? findRelativeCandidates(
-            cells.text,
-            base.map((match) => [match.start, match.end] as [number, number])
-          )
-        : [];
+      const relative = resolveRelative ? findRelativeCandidates(cells.text, base) : [];
 
       const emit = (resolved: Map<string, string>) => {
         if (disposed) return;
-        const entries: Array<{ match: TermLinkMatch; target: string }> = [
-          ...base.map((match) => ({ match, target: match.text })),
-          ...selectRelativeLinks(relative, resolved).map((candidate) => ({
-            match: {
-              start: candidate.start,
-              end: candidate.end,
-              text: candidate.text,
-              kind: 'file' as const,
-            },
-            target: resolved.get(candidate.text) ?? candidate.text,
-          })),
-        ].sort((a, b) => a.match.start - b.match.start);
+        const entries: Array<{ match: TermLinkMatch; target: string }> = base.map((match) => ({
+          match,
+          target: match.text,
+        }));
+        for (const candidate of selectRelativeLinks(relative, resolved)) {
+          const target = resolved.get(candidate.text);
+          if (target) entries.push({ match: candidate, target });
+        }
+        entries.sort((a, b) => a.match.start - b.match.start);
         callback(
           entries.length === 0
             ? undefined
@@ -476,49 +473,56 @@ export interface RelativeLinkResolver {
 
 /**
  * Ask the backend which candidates exist under the tab's live working
- * directory. Results are cached per `cwd` + candidate for a second: hovering
- * re-asks the provider on every cell change, while a `cd` must still be picked
- * up promptly.
+ * directory. Results are cached per candidate for a second and only the
+ * missing or stale ones are sent: hovering re-asks the provider on every line
+ * change, while a `cd` must still be picked up promptly.
  */
 export function createRelativeLinkResolver(tabId: string): RelativeLinkResolver {
   const cache = new Map<string, { path: string | null; at: number }>();
   let cwd: string | null = null;
 
-  const remember = (key: string, path: string | null) => {
-    cache.set(key, { path, at: Date.now() });
+  const remember = (candidate: string, path: string | null) => {
+    cache.set(candidate, { path, at: Date.now() });
     if (cache.size > RESOLVE_CACHE_LIMIT) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
   };
 
+  const resolve = async (candidates: string[]): Promise<Map<string, string>> => {
+    const now = Date.now();
+    const hits = new Map<string, string>();
+    const missing: string[] = [];
+    for (const candidate of candidates) {
+      const entry = cache.get(candidate);
+      if (entry && now - entry.at < RESOLVE_TTL_MS) {
+        if (entry.path) hits.set(candidate, entry.path);
+      } else {
+        missing.push(candidate);
+      }
+    }
+    if (missing.length === 0) return hits;
+
+    const response = await invoke<{ cwd: string; resolved: Record<string, string> }>(
+      'resolve_terminal_links',
+      { tabId, candidates: missing }
+    );
+    if (response.cwd !== cwd) {
+      cache.clear();
+      cwd = response.cwd;
+      // Anything read from the cache was resolved against the old directory.
+      if (missing.length < candidates.length) return resolve(candidates);
+    }
+    for (const candidate of missing) {
+      const path = response.resolved[candidate] ?? null;
+      remember(candidate, path);
+      if (path) hits.set(candidate, path);
+    }
+    return hits;
+  };
+
   return {
-    async resolve(candidates) {
-      const now = Date.now();
-      if (cwd !== null) {
-        const entries = candidates.map((candidate) => cache.get(`${cwd}\n${candidate}`));
-        if (entries.every((entry) => entry !== undefined && now - entry.at < RESOLVE_TTL_MS)) {
-          const hits = new Map<string, string>();
-          candidates.forEach((candidate, index) => {
-            const path = entries[index]?.path;
-            if (path) hits.set(candidate, path);
-          });
-          return hits;
-        }
-      }
-      const response = await invoke<{ cwd: string; resolved: Record<string, string> }>(
-        'resolve_terminal_links',
-        { tabId, candidates }
-      );
-      if (response.cwd !== cwd) {
-        cache.clear();
-        cwd = response.cwd;
-      }
-      for (const candidate of candidates) {
-        remember(`${response.cwd}\n${candidate}`, response.resolved[candidate] ?? null);
-      }
-      return new Map(Object.entries(response.resolved));
-    },
+    resolve,
     dispose() {
       cache.clear();
     },
@@ -541,11 +545,7 @@ export function attachLinkCommandModifier(term: Terminal): LinkCommandModifier {
   let held = false;
 
   const sync = () => {
-    const link = (
-      term as unknown as {
-        _core?: { linkifier?: { currentLink?: { link: ILink } } };
-      }
-    )._core?.linkifier?.currentLink?.link;
+    const link = getCore(term)?.linkifier?.currentLink?.link;
     if (!link?.decorations) return;
     link.decorations.underline = held;
     link.decorations.pointerCursor = held;

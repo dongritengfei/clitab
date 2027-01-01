@@ -102,27 +102,30 @@ const GROW_CONFIRM_SCANS = 2;
     is a real layout change, not scrolling noise: apply it once it survives this
     many consecutive measurements, which outlasts a half-applied repaint. */
 const BOTTOM_CONFIRM_SCANS = 3;
-/** Live chunks are coalesced into one mirror write per frame; this caps the
-    latency when frames are throttled (occluded window) or arrive in a burst. */
+/** Live writes are coalesced into one mirror write per frame; this caps the
+    batch so a burst is not held without bound. */
 const WRITE_FLUSH_MAX_MS = 60;
-const WRITE_FLUSH_MAX_BYTES = 256 * 1024;
+const BATCH_MAX_BYTES = 256 * 1024;
 const textEncoder = new TextEncoder();
+
+/** Join byte chunks into one buffer for a single mirror write. */
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const data = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    data.set(part, offset);
+    offset += part.byteLength;
+  }
+  return data;
+}
 /** Row ceiling, further bounded to 70% of the grid: a strip taller than that
     would cover the very history the user scrolled up to read. Sized against
     the real thing (PTY probe, Claude Code 2.1.308): a "/" box+menu block is
     ~23 rows on a 40-row grid, and every block is blank-delimited above and
     below, so the scan finds the true extent — the cap is only a fuse. */
 const MAX_CONTENT_ROWS = 30;
-/** DEC synchronized-output framing (ink-style TUIs bracket each repaint with
-    ESC[?2026h … ESC[?2026l). PTY reads split a frame across chunks; writing
-    or scanning half a frame makes the mirrored input box jump/blink, so the
-    mirror buffers a frame and parses it in one piece. The timeout/size caps
-    are only a fuse for producers that open a frame and never close it. */
-const SYNC_OUTPUT_PREFIX = [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36]; // ESC[?2026
-const SYNC_OUTPUT_OPEN = 0x68; // 'h'
-const SYNC_OUTPUT_CLOSE = 0x6c; // 'l'
-const SYNC_FRAME_TIMEOUT_MS = 200;
-const SYNC_FRAME_MAX_BYTES = 256 * 1024;
 
 /** The strip's height in grid rows plus the mirror's downward shift inside
  * the clipped host (0 = rows sit exactly over the primary's). */
@@ -260,13 +263,6 @@ export const InputStrip: React.FC<InputStripProps> = ({
     let lastBottomPx = NaN;
     let lastLeftPx = NaN;
     let lastHeightPx = -1;
-    // Synchronized-output frame state: syncOpen while bytes after an opening
-    // marker are held; syncTail keeps a marker split across chunks matchable.
-    let syncOpen = false;
-    let syncTail = new Uint8Array(0);
-    let syncFrame: Uint8Array[] = [];
-    let syncFrameBytes = 0;
-    let syncFrameTimer: number | undefined;
     const detachers: (() => void)[] = [];
     snapshotLanded.current = false;
     pending.current = [];
@@ -289,6 +285,13 @@ export const InputStrip: React.FC<InputStripProps> = ({
     const sameGeo = (a: StripGeometry, b: StripGeometry) =>
       a.rows === b.rows && a.shiftCells === b.shiftCells;
 
+    /** Whether the primary's viewport has scrolled past the end of its buffer,
+        which switches the strip to its cropped height mode. */
+    const isCropped = () => {
+      const buf = primary.buffer.active;
+      return !(buf.viewportY + primary.rows >= buf.length);
+    };
+
     const scheduleConfirm = (delay: number) => {
       if (confirmTimer !== undefined) return;
       confirmTimer = window.setTimeout(() => {
@@ -298,7 +301,8 @@ export const InputStrip: React.FC<InputStripProps> = ({
     };
 
     /**
-     * Whether a freshly scanned block may replace the applied one.
+     * Whether a freshly scanned block may replace the applied one, or null
+     * when it must not.
      *
      * While the agent streams, the block's top boundary rides the scrolling
      * output: the row just above the input box alternates between blank and
@@ -311,14 +315,11 @@ export const InputStrip: React.FC<InputStripProps> = ({
      * a repaint split across PTY chunks can blank the box's chrome for a
      * single measurement.
      */
-    const considerGeometry = (next: StripGeometry, now: number): boolean => {
-      if (!appliedGeo) {
-        appliedGeo = next;
-        return true;
-      }
+    const considerGeometry = (next: StripGeometry, now: number): StripGeometry | null => {
+      if (!appliedGeo) return next;
       if (sameGeo(next, appliedGeo)) {
         candidate = null;
-        return false;
+        return null;
       }
       if (now - lastFeedAt < STREAM_QUIET_MS) {
         // shiftCells encodes the block's bottom row: a change there is real
@@ -330,11 +331,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
         if (allowed) {
           if (candidate && sameGeo(next, candidate)) {
             candidateScans += 1;
-            if (candidateScans >= needed) {
-              appliedGeo = next;
-              candidate = null;
-              return true;
-            }
+            if (candidateScans >= needed) return next;
           } else {
             candidate = next;
             candidateScans = 1;
@@ -345,20 +342,16 @@ export const InputStrip: React.FC<InputStripProps> = ({
         // Re-measure once the stream has had time to pause, so a held change
         // still lands when no further bytes arrive.
         scheduleConfirm(STREAM_QUIET_MS);
-        return false;
+        return null;
       }
       if (candidate && sameGeo(next, candidate)) {
-        if (now - candidateSince >= CHANGE_CONFIRM_MS) {
-          appliedGeo = next;
-          candidate = null;
-          return true;
-        }
+        if (now - candidateSince >= CHANGE_CONFIRM_MS) return next;
       } else {
         candidate = next;
         candidateSince = now;
       }
       scheduleConfirm(Math.max(1, CHANGE_CONFIRM_MS - (now - candidateSince)));
-      return false;
+      return null;
     };
 
     // Row-grid geometry, measured from the DOM on every pass: `offset` is the
@@ -381,10 +374,9 @@ export const InputStrip: React.FC<InputStripProps> = ({
       const left = Math.max(0, screenRect.left - hostRect.left);
       // Before the snapshot lands the mirror buffer is empty; sizing to it
       // would flash a cap-height strip. One row until the fence callback.
-      // Scroll-bottom state is read from the *primary's* viewport (the same
-      // expression as the parent's awayFromBottom): the mirror never scrolls.
-      const primaryBuf = primary.buffer.active;
-      const crop = !(primaryBuf.viewportY + primary.rows >= primaryBuf.length);
+      // The crop state is read from the *primary's* viewport — the mirror
+      // never scrolls.
+      const crop = isCropped();
       const geo = snapshotLanded.current
         ? stripGeometry(mirror, crop)
         : { rows: 1, shiftCells: 0 };
@@ -396,8 +388,9 @@ export const InputStrip: React.FC<InputStripProps> = ({
       bypassNext = false;
       lastCrop = crop;
       if (snapshotLanded.current) geoInitialized = true;
-      if (bypass || considerGeometry(geo, now)) {
-        appliedGeo = geo;
+      const accepted = bypass ? geo : considerGeometry(geo, now);
+      if (accepted) {
+        appliedGeo = accepted;
         candidate = null;
       }
       const applied = appliedGeo ?? geo;
@@ -431,12 +424,6 @@ export const InputStrip: React.FC<InputStripProps> = ({
       }, wait);
     };
 
-    const clearSyncFrameTimer = () => {
-      if (syncFrameTimer !== undefined) {
-        window.clearTimeout(syncFrameTimer);
-        syncFrameTimer = undefined;
-      }
-    };
     const flushWrites = () => {
       if (writeRaf !== undefined) {
         cancelAnimationFrame(writeRaf);
@@ -450,17 +437,9 @@ export const InputStrip: React.FC<InputStripProps> = ({
       const parts = writeParts;
       writeParts = [];
       writeBytes = 0;
-      let total = 0;
-      for (const part of parts) total += part.byteLength;
-      const data = new Uint8Array(total);
-      let offset = 0;
-      for (const part of parts) {
-        data.set(part, offset);
-        offset += part.byteLength;
-      }
       // Measure from the parsed callback: the buffer then holds everything
       // that arrived this frame, never a half-applied repaint.
-      mirror.write(data, () => {
+      mirror.write(concatBytes(parts), () => {
         if (!disposed) scheduleMeasure();
       });
     };
@@ -469,7 +448,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
       if (data.byteLength === 0) return;
       writeParts.push(data);
       writeBytes += data.byteLength;
-      if (writeBytes >= WRITE_FLUSH_MAX_BYTES) {
+      if (writeBytes >= BATCH_MAX_BYTES) {
         flushWrites();
         return;
       }
@@ -485,92 +464,13 @@ export const InputStrip: React.FC<InputStripProps> = ({
         flushWrites();
       }, WRITE_FLUSH_MAX_MS);
     };
-    const flushSyncFrame = () => {
-      clearSyncFrameTimer();
-      if (syncFrame.length === 0) return;
-      const chunks = syncFrame;
-      syncFrame = [];
-      syncFrameBytes = 0;
-      let total = 0;
-      for (const part of chunks) total += part.byteLength;
-      const data = new Uint8Array(total);
-      let offset = 0;
-      for (const part of chunks) {
-        data.set(part, offset);
-        offset += part.byteLength;
-      }
-      queueMirrorWrite(data);
-    };
-    const flushStalledSyncFrame = () => {
-      syncFrameTimer = undefined;
-      if (syncFrame.length === 0) return;
-      // The closing marker never arrived (or the frame is oversized): treat
-      // the held bytes as complete and stop blocking later chunks on it.
-      syncOpen = false;
-      flushSyncFrame();
-    };
-    const appendToSyncFrame = (part: Uint8Array) => {
-      if (part.byteLength === 0) return;
-      syncFrame.push(part);
-      syncFrameBytes += part.byteLength;
-      if (syncFrameBytes >= SYNC_FRAME_MAX_BYTES) {
-        syncOpen = false;
-        flushSyncFrame();
-      } else if (syncFrameTimer === undefined) {
-        syncFrameTimer = window.setTimeout(flushStalledSyncFrame, SYNC_FRAME_TIMEOUT_MS);
-      }
-    };
-    // Every live byte enters the mirror here. A synchronized frame is held
-    // from its opening marker to its closing one and flushed as one write, so
-    // the mirror only ever parses — and is scanned — on whole frames, never a
-    // half-applied repaint. Each frame flushes as soon as its closing marker's
-    // last byte arrives, even when one chunk carries several frames.
+    // Every live unit enters the mirror here; the parent frames the stream
+    // into whole DEC synchronized-output repaints, so the mirror only parses
+    // — and is scanned on — complete frames, never half a repaint.
     const writeToMirror = (chunk: Uint8Array) => {
       if (chunk.byteLength === 0) return;
       lastFeedAt = performance.now();
-      const tailLen = syncTail.length;
-      const total = new Uint8Array(tailLen + chunk.length);
-      total.set(syncTail);
-      total.set(chunk, tailLen);
-      let pos = 0;
-      for (let i = 0; i + 8 <= total.length; i++) {
-        if (total[i] !== 0x1b || total[i + 1] !== 0x5b || total[i + 2] !== 0x3f) continue;
-        let match = true;
-        for (let j = 3; j < 7; j++) {
-          if (total[i + j] !== SYNC_OUTPUT_PREFIX[j]) {
-            match = false;
-            break;
-          }
-        }
-        if (!match) continue;
-        const final = total[i + 7];
-        i += 7;
-        if (final !== SYNC_OUTPUT_OPEN && final !== SYNC_OUTPUT_CLOSE) continue;
-        const endInChunk = i - tailLen;
-        if (endInChunk < 0) continue;
-        if (final === SYNC_OUTPUT_OPEN) {
-          if (syncOpen) {
-            appendToSyncFrame(chunk.subarray(pos, endInChunk + 1));
-          } else {
-            queueMirrorWrite(chunk.subarray(pos, endInChunk + 1));
-            syncOpen = true;
-          }
-        } else if (syncOpen) {
-          appendToSyncFrame(chunk.subarray(pos, endInChunk + 1));
-          syncOpen = false;
-          flushSyncFrame();
-        } else {
-          queueMirrorWrite(chunk.subarray(pos, endInChunk + 1));
-        }
-        pos = endInChunk + 1;
-      }
-      const rest = chunk.subarray(pos);
-      if (rest.byteLength > 0) {
-        if (syncOpen) appendToSyncFrame(rest);
-        else queueMirrorWrite(rest);
-      }
-      const keep = Math.min(7, total.length);
-      syncTail = total.slice(total.length - keep);
+      queueMirrorWrite(chunk);
     };
 
     const serialize = new SerializeAddon();
@@ -641,8 +541,7 @@ export const InputStrip: React.FC<InputStripProps> = ({
         // scroll). Only crossing the primary's scroll-bottom boundary changes
         // what the strip must show — live writes schedule their own scan from
         // the coalesced flush, so everything else is a no-op here.
-        const buf = primary.buffer.active;
-        const crop = !(buf.viewportY + primary.rows >= buf.length);
+        const crop = isCropped();
         if (crop === lastCrop) return;
         scheduleMeasure();
       },
@@ -703,10 +602,6 @@ export const InputStrip: React.FC<InputStripProps> = ({
       if (writeRaf !== undefined) cancelAnimationFrame(writeRaf);
       writeParts = [];
       writeBytes = 0;
-      clearSyncFrameTimer();
-      syncFrame = [];
-      syncFrameBytes = 0;
-      syncTail = new Uint8Array(0);
       snapshotLanded.current = false;
       pending.current = [];
       props.current.onReady(null);

@@ -42,6 +42,7 @@ import {
   findContentAnchorTarget,
   type ContentAnchor,
 } from '../lib/termAnchor';
+import { createSyncOutputFramer, type SyncOutputUnit } from '../lib/termSyncOutput';
 import { InputStrip, type InputStripHandle } from './InputStrip';
 
 interface TerminalProps {
@@ -715,11 +716,10 @@ const TerminalImpl: React.FC<TerminalProps> = ({
     }
 
     function applyRepaintTarget(target: number) {
-      const clamped = Math.max(0, Math.min(target, contentBottomY(term)));
       invalidateFitRestore();
       // The pre-clear view was detached; stay detached even if the restored
       // row happens to sit at the bottom of a partially emitted repaint.
-      scrollToLineNow(term, clamped, true);
+      scrollToLineNow(term, target, true);
       repaintDetachedHold = true;
       scheduleRepaintSettle();
       syncFollow(false);
@@ -1006,6 +1006,16 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       send(textEncoder.encode(data));
     });
 
+    // Qoder's TUI only wraps repaints in DEC 2026 synchronized output after it
+    // identifies the terminal (env allowlist or an XTVERSION reply). xterm.js
+    // answers DA1 but has no XTVERSION responder, so reply on its behalf and
+    // let the sync framer hold every repaint intact.
+    const xtversionHandler = term.parser.registerCsiHandler({ prefix: '>', final: 'q' }, (params) => {
+      if (params.length > 0 && !(params.length === 1 && params[0] === 0)) return false;
+      if (!disposed) callbacks.current.onInput(tabId, textEncoder.encode('\x1bP>|xterm.js(5.5.0)\x1b\\'));
+      return true;
+    });
+
     // WKWebView IME recovery, Shift+Enter's kitty encoding + the Cmd-229
     // drop, and trackpad tap-to-drag filtering — shared with the input
     // strip's mirror, rationale in lib/termInput.ts.
@@ -1204,7 +1214,7 @@ const TerminalImpl: React.FC<TerminalProps> = ({
           const found = findFitAnchorLine(fitAnchorLine);
           // A missing anchor was trimmed out of the scrollback by the resize;
           // the closest surviving content is the new top.
-          const target = found < 0 ? 0 : Math.max(0, Math.min(found, contentBottomY(term)));
+          const target = found < 0 ? 0 : Math.min(found, contentBottomY(term));
           if (b.viewportY !== target) scrollLinesNow(term, target - b.viewportY);
         }
         syncContentBottomHeight(term);
@@ -1255,6 +1265,50 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       else stripPendingRef.current?.push(chunk);
     };
 
+    // One live unit is either pass-through bytes or a complete DEC
+    // synchronized-output frame; either way xterm parses it as a single
+    // write, so a repaint never lands on screen half-applied. Follow state,
+    // scrollback-clear detection and the mirror all see the same atomic unit.
+    const emitLiveUnit = (unit: SyncOutputUnit) => {
+      if (disposed) return;
+      const { data: chunk, endSeq: seqEnd, done } = unit;
+      const clearsScrollback = scanForScrollbackClear(chunk);
+      if (repaintAnchor) {
+        queueRepaintChunk(chunk, seqEnd, done);
+        return;
+      }
+      if (clearsScrollback) {
+        const before = term.buffer.active;
+        if (before.type !== 'alternate') {
+          if (!isAtBottom(term)) {
+            if (performance.now() - lastFitAt <= REPAINT_RESIZE_WINDOW_MS) {
+              const anchor = captureContentAnchor(before, before.viewportY, term.rows);
+              if (anchor) {
+                startRepaintRestore(anchor);
+                queueRepaintChunk(chunk, seqEnd, done);
+                return;
+              }
+            }
+          } else {
+            holdFollowingThroughClear();
+          }
+        }
+      }
+      writeTerm(chunk, seqEnd, () => {
+        done?.();
+        syncContentBottom(term);
+        flushEviction();
+        syncFollow(chunk.byteLength > 0);
+        evaluateStripRef.current();
+        if (repaintDetachedHold) scheduleRepaintSettle();
+      });
+      feedStrip(chunk);
+    };
+    // Live output is framed before it reaches either screen: TUIs wrap each
+    // repaint in ESC[?2026h … ESC[?2026l, but xterm ignores the mode, so a
+    // frame split across PTY reads/batches would paint in pieces and flicker.
+    const liveFramer = createSyncOutputFramer(emitLiveUnit);
+
     // Replay whatever the PTY produced before we were listening, then stream.
     // When a pre-reload snapshot was restored, the backend only sends the
     // tail after the snapshot's stream position and it is applied as ordinary
@@ -1272,43 +1326,13 @@ const TerminalImpl: React.FC<TerminalProps> = ({
         .attach(tabId, (chunk, isReplay, done, endSeq) => {
           if (disposed) return;
           if (!isReplay) {
-            // Live chunks, fences, and the post-snapshot replay tail; xterm
-            // runs the callback after this write and everything queued before
-            // it has been parsed. Follow state and strip visibility piggyback
-            // on the same ordering guarantee: buffer transitions (alt-screen
-            // entry/exit, scrollback trims) are settled.
+            // Live chunks, fences, and the post-snapshot replay tail. Framing
+            // happens first: emitLiveUnit receives whole repaint frames, and
+            // xterm invokes the write callback after the unit and everything
+            // queued before it has been parsed, so follow state and strip
+            // visibility see settled buffer transitions.
             const seqEnd = endSeq ?? parsedSeq + chunk.byteLength;
-            const clearsScrollback = scanForScrollbackClear(chunk);
-            if (repaintAnchor) {
-              queueRepaintChunk(chunk, seqEnd, done);
-              return;
-            }
-            if (clearsScrollback) {
-              const before = term.buffer.active;
-              if (before.type !== 'alternate') {
-                if (!isAtBottom(term)) {
-                  if (performance.now() - lastFitAt <= REPAINT_RESIZE_WINDOW_MS) {
-                    const anchor = captureContentAnchor(before, before.viewportY, term.rows);
-                    if (anchor) {
-                      startRepaintRestore(anchor);
-                      queueRepaintChunk(chunk, seqEnd, done);
-                      return;
-                    }
-                  }
-                } else {
-                  holdFollowingThroughClear();
-                }
-              }
-            }
-            writeTerm(chunk, seqEnd, () => {
-              done?.();
-              syncContentBottom(term);
-              flushEviction();
-              syncFollow(chunk.byteLength > 0);
-              evaluateStripRef.current();
-              if (repaintDetachedHold) scheduleRepaintSettle();
-            });
-            feedStrip(chunk);
+            liveFramer.push(chunk, seqEnd, done);
             return;
           }
           // The snapshot's seq no longer overlaps the replay ring (or no
@@ -1417,6 +1441,8 @@ const TerminalImpl: React.FC<TerminalProps> = ({
       detachIme();
       detachSmartCopy();
       detachPaste();
+      liveFramer.dispose();
+      xtversionHandler.dispose();
       callbacks.current.detach(tabId);
       linkProvider.dispose();
       relativeLinks.dispose();

@@ -21,7 +21,8 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
   working: each tab carries a live turn timer while its agent runs.
 - **Jump to what needs you** — `⌘J` (next tab waiting for input); flashing
   tabs, a Dock badge and macOS notifications point the way.
-- **Fast switching** — `⌘1–9` go straight to a tab.
+- **Fast switching** — `⌘1–9` go straight to a tab; `⌃Tab` / `⌃⇧Tab`
+  cycle forward and backward from anywhere, wrapping at the ends.
 - **Tab dashboard** — live tool timer, last turn's duration and waiting
   notices, via the optional agent hooks.
 - **Session timeline** — a clickable log of every prompt you submitted and
@@ -59,8 +60,10 @@ Built with [Tauri 2](https://tauri.app) (Rust + portable-pty) and
   the logical line back together instead of adding a newline per visual row;
   real line breaks, lists and blank lines are preserved.
 - **Clickable links** — hold `⌘` while hovering a link to underline it and
-  click to open: `http(s)` URLs open in your browser; absolute and `~/` file
-  paths (with optional `:line[:col]`) open in the default app. Links stay
+  click to open: `http(s)` URLs open in your browser; absolute, `~/` and
+  relative file paths (with optional `:line[:col]`) open in the default app.
+  Relative paths and bare filenames are resolved against the tab's current
+  working directory and only become links when the file exists. Links stay
   clickable across soft-wrapped and hard-wrapped rows.
 - **Check for updates** — clitab checks GitHub Releases at launch; when a
   newer version is available, an update button appears in the top-right

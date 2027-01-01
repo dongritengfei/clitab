@@ -1,6 +1,6 @@
 {
   "productName": "clitab",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "identifier": "com.clitab.app",
   "build": {
     "beforeDevCommand": "npm run dev",
